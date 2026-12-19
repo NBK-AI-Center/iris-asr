@@ -1,0 +1,15 @@
+# Once a month, one pull request that moves the pinned GitHub Actions to their latest
+# releases, once each release is a week old. Python packages and the Docker base images are
+# left out: they are on the model's path, so they change by hand, after the exact comparison
+# with the base model (README.md, "How transcripts stay identical").
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

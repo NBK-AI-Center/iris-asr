@@ -1,0 +1,7 @@
+# The image gets only what it needs: a small context, and no secrets by accident.
+*
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+**/__pycache__

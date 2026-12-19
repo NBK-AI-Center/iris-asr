@@ -1,0 +1,6 @@
+.env
+.DS_Store
+__pycache__/
+/models/
+# Manifests of recordings and runs over them may hold personal data.
+*.jsonl

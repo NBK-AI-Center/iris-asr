@@ -1,0 +1,9 @@
+# Checks before every commit. Turn them on once in your clone:
+#   uvx pre-commit install
+# gitleaks stops a commit that holds a key, a token or a password. Pinned to the
+# commit of its tag: a tag can be moved, a commit cannot.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks

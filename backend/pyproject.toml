@@ -1,0 +1,205 @@
+[project]
+name = "asr"
+version = "0.1.0"
+description = "Iris speech recognition: GigaAM with batched, exact inference"
+# 3.14: uuid.uuid7(), t-strings (PEP 750), remote debugging can be switched off (PEP 768).
+requires-python = ">=3.14"
+# No version bounds: uv.lock pins every version. A bound needs a reason in a comment.
+dependencies = [
+    "fastapi",
+    # The model code. Pinned to one commit in [tool.uv.sources]: ADR 0004.
+    "gigaam",
+    "httpx",
+    "numpy",
+    # 1.45.2: a forged traceparent no longer stalls the event loop.
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
+    "opentelemetry-instrumentation-fastapi",
+    "opentelemetry-instrumentation-httpx",
+    "opentelemetry-sdk>=1.45.2",
+    "prometheus-client",
+    "pydantic",
+    "pydantic-settings",
+    # 2.15: closes a known vulnerability.
+    "pyjwt[crypto]>=2.15",
+    # The OpenAI form of uploads (multipart/form-data): ADR 0009.
+    "python-multipart>=0.0.34",
+    # Weights of the Hugging Face layout, read without running the model's own code.
+    "safetensors",
+    "soundfile",
+    "structlog",
+    "torch",
+    "torchaudio",
+    "uvicorn",
+]
+
+[project.scripts]
+asr-transcribe = "asr.cli.transcribe:main"
+asr-compare = "asr.cli.compare:main"
+
+[dependency-groups]
+dev = [
+    "import-linter",
+    "mypy",
+    "pip-audit",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "pytest-randomly",
+    "ruff",
+]
+
+[build-system]
+# The build backend changes between minor versions of uv.
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+# A release younger than a day is not installed: broken releases are found within a day.
+exclude-newer = "1 day"
+# Relative exclude-newer needs uv 0.12.
+required-version = ">=0.12"
+# gigaam pins onnx 1.19 and onnxruntime 1.23 for its ONNX export. They have no wheels
+# for Python 3.14, and this service never imports them. ADR 0004.
+override-dependencies = [
+    "onnx; sys_platform == 'never'",
+    "onnxruntime; sys_platform == 'never'",
+]
+
+[tool.uv.sources]
+# The commit the parity checks were made against. A new one repeats them: ADR 0004.
+gigaam = { git = "https://github.com/salute-developers/GigaAM.git", rev = "323ca6982c2238f9a7dd728e769dce09e1bcb908" }
+
+[tool.ruff]
+line-length = 88
+target-version = "py314"
+
+[tool.ruff.lint]
+# One rule set for every repository. Why each group is here:
+select = [
+    "ASYNC", # blocking calls in async code: requests, time.sleep, open
+    "B",     # likely bugs: mutable defaults, lost exceptions
+    "BLE",   # "except Exception" that hides errors
+    "C4",    # simpler comprehensions
+    "DTZ",   # datetimes without a time zone
+    "E",     # pycodestyle errors
+    "ERA",   # commented-out code is dead code
+    "F",     # unused imports and variables, undefined names
+    "I",     # import order
+    "N",     # naming
+    "PGH",   # "# noqa" and "# type: ignore" without a rule code
+    "PT",    # pytest style
+    "RUF",   # ruff's own rules, including unused "# noqa" (RUF100)
+    "S",     # security: assert, SQL built from strings, weak random, secrets in code
+    "SIM",   # simpler code
+    "T20",   # print(): logs go through structlog
+    "TID",   # banned APIs and relative imports
+    "UP",    # modern syntax for this Python
+    "W",     # pycodestyle warnings
+]
+
+# N818: a domain code reads as a fact, "raise AlreadyPaid", not as "...Error".
+ignore = ["N818"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may assert and use made-up passwords.
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"uuid.uuid4".msg = "Use uuid.uuid7(): ids sort by creation time."
+"requests".msg = "Use httpx.AsyncClient: input and output are async only."
+"time.sleep".msg = "Never sleep: wait for an event, or pass a clock."
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+files = ["src", "tests"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+
+[[tool.mypy.overrides]]
+# Test bodies are checked; fixtures and tests need no annotations.
+module = "tests.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+# Libraries without type information: their values are Any where they enter.
+module = ["gigaam", "gigaam.*", "hydra.*", "omegaconf.*", "soundfile", "torchaudio.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+# Every run measures coverage. A part of the tests: pytest tests/api --no-cov
+addopts = ["--strict-markers", "--strict-config", "-ra", "--cov=src/asr"]
+xfail_strict = true
+# A warning is an error. The two below come from httpx's test transport: it never closes
+# an upload it left half-read when the app answered first, a form or a stream of chunks,
+# and when its loop closes under it the warning falls on whatever test runs then.
+filterwarnings = [
+    "error",
+    "ignore:coroutine method 'aclose' of '(MultipartStream|AsyncIteratorByteStream).__aiter__' was never awaited:RuntimeWarning",
+    "ignore:Exception ignored while finalizing async generator <async_generator object (MultipartStream|AsyncIteratorByteStream).__aiter__:pytest.PytestUnraisableExceptionWarning",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+asyncio_debug = true
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
+exclude_also = ['if __name__ == "__main__":']
+
+[tool.importlinter]
+root_package = "asr"
+# Lets the contracts below forbid outside packages such as fastapi.
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: a lower layer never imports a higher one"
+type = "layers"
+containers = ["asr"]
+# inference and cli: ADR 0003.
+layers = [
+    "main | cli",
+    "api",
+    "inference",
+    "(clients)",
+    "settings",
+    "(utils)",
+]
+# Every top-level package must sit in a layer: a new folder needs a place here first.
+exhaustive = true
+
+[[tool.importlinter.contracts]]
+name = "A REST topic: http -> service -> schemas and codes"
+type = "layers"
+containers = ["asr.api.v1.*"]
+layers = ["http", "(workflows)", "(activities)", "service", "(schemas) | (codes)"]
+# A file with any other name in a topic fails this contract.
+exhaustive = true
+
+[[tool.importlinter.contracts]]
+name = "Decisions know nothing about HTTP"
+type = "forbidden"
+source_modules = ["asr.api.v1.*.service", "asr.api.v1.*.codes"]
+forbidden_modules = ["fastapi", "starlette", "asr.api.v1.*.http"]
+
+[[tool.importlinter.contracts]]
+name = "The model knows nothing about HTTP"
+type = "forbidden"
+source_modules = ["asr.inference"]
+forbidden_modules = ["fastapi", "starlette", "asr.api"]

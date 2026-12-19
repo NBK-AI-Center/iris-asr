@@ -1,0 +1,211 @@
+"""The engine: gigaam's own texts, and honest doubt in batches it would not run."""
+
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+import soundfile
+import torch
+from prometheus_client import REGISTRY
+
+from asr.inference import engine
+from asr.inference.engine import (
+    Chunk,
+    Recognizer,
+    TorchEngine,
+    open_model,
+    peak_memory,
+)
+from asr.settings import Batching, Model, Segmentation
+from tests import tiny
+from tests.apps import quiet_settings
+
+PIECES = [
+    (0.05, "ru"),
+    (0.5, "kk"),
+    (1.3, "en"),
+    (2.7, "auto"),
+    (4.1, "ru-kk"),
+    (7.9, "kz"),
+    (11.2, "kk"),
+    (29.9, "ru"),
+]
+# On a CPU in fp32 another shape of the batch moves the scores by far less.
+NOISE = 1e-3
+
+
+@pytest.fixture(scope="module")
+def model():
+    return tiny.asr()
+
+
+@pytest.fixture(scope="module")
+def chunks() -> list[Chunk]:
+    return [
+        Chunk(tiny.speech(seconds, seed=index), language)
+        for index, (seconds, language) in enumerate(PIECES)
+    ]
+
+
+@pytest.fixture(scope="module")
+def gigaams(model, chunks, tmp_path_factory) -> list[str]:
+    """The texts of gigaam's transcribe(), file by file."""
+    texts = []
+    path: Path = tmp_path_factory.mktemp("pieces") / "piece.wav"
+    for chunk in chunks:
+        soundfile.write(path, chunk.samples, 16_000, subtype="FLOAT")
+        result = model.transcribe(str(path), language=chunk.language)
+        texts.append(result["e2e"].text)
+    assert all(texts)
+    assert len(set(texts)) > 1
+    return texts
+
+
+@contextmanager
+def threads(recognizer: Recognizer) -> Iterator[TorchEngine]:
+    """The engine of the service on its threads, without a warm-up."""
+    with (
+        ThreadPoolExecutor(1) as encoder,
+        ThreadPoolExecutor(1) as search,
+        ThreadPoolExecutor(1) as singles,
+    ):
+        yield TorchEngine(recognizer, encoder, search, singles)
+
+
+def test_pieces_alone_get_the_texts_of_gigaams_transcribe(model, chunks, gigaams):
+    assert Recognizer(model, NOISE).alone(chunks) == gigaams
+
+
+def test_a_batch_of_gigaams_own_gets_its_texts(model, chunks, gigaams):
+    recognizer = Recognizer(model, NOISE)
+
+    assert recognizer.texts(recognizer.hear(chunks)) == gigaams
+    assert recognizer.gigaam(chunks) == gigaams
+
+
+def test_a_shared_batch_gives_the_same_texts(model, chunks, gigaams):
+    recognizer = Recognizer(model, NOISE)
+
+    drafts = recognizer.drafts(recognizer.hear(chunks, whole_seconds=True))
+
+    assert [draft.text for draft in drafts] == gigaams
+    assert all(draft.sure for draft in drafts)
+
+
+def test_under_noise_the_texts_are_the_same_but_not_sure(model, chunks, gigaams):
+    recognizer = Recognizer(model, noise=100.0)
+
+    drafts = recognizer.drafts(recognizer.hear(chunks, whole_seconds=True))
+
+    assert [draft.text for draft in drafts] == gigaams
+    assert not any(draft.sure for draft in drafts)
+
+
+async def test_shared_batches_come_in_few_shapes_and_exact_ones_as_gigaam_pads(
+    model, chunks, monkeypatch
+):
+    """cuDNN plans each new shape, so a shared batch is whole seconds wide."""
+    heard = tiny.listen(model, monkeypatch)
+
+    with threads(Recognizer(model, NOISE)) as torch_engine:
+        await torch_engine.shared(chunks[:3])
+        await torch_engine.exact(chunks[:3])
+        await torch_engine.exact(chunks[3:5])
+
+    assert [batch.waves.shape[1] / 16_000 for batch in heard] == [2.0, 1.3, 4.1]
+    assert [batch.languages for batch in heard] == [
+        ["ru", "kk", "en"],
+        ["ru", "kk", "en"],
+        ["auto", "ru-kk"],
+    ]
+
+
+@pytest.mark.parametrize(("noise", "searches"), [(0.0, []), (100.0, [3, 5, 1])])
+async def test_a_close_choice_is_left_to_gigaams_own_search(
+    model, chunks, gigaams, monkeypatch, noise, searches
+):
+    """Then the batch is heard again: gigaam's search reads the encoder's output."""
+    sizes: list[int] = []
+    decode = model._decode
+
+    def seen(encoded: torch.Tensor, *lengths: torch.Tensor) -> Any:
+        sizes.append(len(encoded))
+        return decode(encoded, *lengths)
+
+    heard = tiny.listen(model, monkeypatch)
+    monkeypatch.setattr(model, "_decode", seen)
+    monkeypatch.setattr(engine, "HEAD_NOISE", noise)
+    before = REGISTRY.get_sample_value("asr_gigaam_searches_total") or 0.0
+
+    with threads(Recognizer(model, NOISE)) as torch_engine:
+        texts = [
+            await torch_engine.exact(chunks[:3]),
+            await torch_engine.exact(chunks[3:]),
+        ]
+        alone = await torch_engine.alone(chunks[:1])
+
+    assert texts == [gigaams[:3], gigaams[3:]]
+    assert alone == gigaams[:1]
+    assert sizes == searches
+    assert len(heard) == 3 + len(searches)
+    after = REGISTRY.get_sample_value("asr_gigaam_searches_total")
+    assert after == before + len(searches)
+
+
+def test_each_piece_of_a_batch_hears_its_own_language(model):
+    """The tags reach the encoder row by row, as LanguageEmbedding.encode_tags does."""
+    samples = torch.from_numpy(tiny.speech(3.0, seed=7)).unsqueeze(0).repeat(3, 1)
+    lengths = torch.full((3,), samples.shape[1])
+
+    with torch.inference_mode():
+        mixed, _ = model.forward(samples, lengths, ["ru", "kk", "en"])
+        alone = [
+            model.forward(samples[:1], lengths[:1], [tag])[0]
+            for tag in ("ru", "kk", "en")
+        ]
+
+    assert not torch.equal(alone[0], alone[1])
+    for row, single in enumerate(alone):
+        torch.testing.assert_close(mixed[row : row + 1], single)
+
+
+async def test_the_opened_model_is_warm_and_answers(
+    model_dir, chunks, gigaams, monkeypatch
+):
+    """The largest batch and a piece alone run before the first request: the card
+    gives its memory at the start."""
+    sizes: list[int] = []
+    encode = Recognizer._encode
+
+    def seen(self: Recognizer, batch: list[Chunk], **kwargs: bool) -> Any:
+        sizes.append(len(batch))
+        return encode(self, batch, **kwargs)
+
+    monkeypatch.setattr(Recognizer, "_encode", seen)
+    settings = quiet_settings(
+        model=Model(device="cpu"),
+        batching=Batching(max_batch_seconds=60, rounding_noise=NOISE),
+        segmentation=Segmentation(fr_batch_size=3),
+    )
+
+    async with open_model(model_dir, settings) as opened:
+        assert sizes == [3, 1]
+        drafts = await opened.engine.shared(chunks[:3])
+        batch = await opened.engine.exact(chunks[:3])
+        alone = await opened.engine.alone(chunks[:3])
+
+    assert [draft.text for draft in drafts] == batch == alone == gigaams[:3]
+    assert sizes == [3, 1, 3, 3, 1, 1, 1]
+    assert opened.name == "torch-fp16"
+    assert opened.info.heads == ("e2e",)
+    assert opened.vad.step_sec == 0.04
+
+
+def test_peak_memory_on_a_cpu_is_zero():
+    with peak_memory(torch.device("cpu")) as peak:
+        torch.zeros(10)
+
+    assert peak == [0]

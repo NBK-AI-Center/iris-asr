@@ -1,0 +1,319 @@
+"""The queue: who shares a batch, what is computed again, and what a failure costs."""
+
+import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+
+import numpy as np
+import pytest
+from prometheus_client import REGISTRY
+
+from asr.inference.batching import (
+    BATCH_FAILURES,
+    MicroBatcher,
+    ModelLost,
+    PieceFailed,
+    next_batch,
+)
+from asr.inference.engine import Chunk
+from asr.settings import Batching
+from tests.apps import FakeEngine
+
+
+def chunk(seconds: float) -> Chunk:
+    return Chunk(np.zeros(int(seconds * 16_000), np.float32), "kk")
+
+
+class Card(FakeEngine):
+    """Texts that say how a piece was computed: "shared 2" is a piece of 2 s."""
+
+    def text(self, kind: str, chunk: Chunk) -> str:
+        return f"{kind} {chunk.seconds:g}"
+
+
+@asynccontextmanager
+async def serving(engine: FakeEngine, **changes: float) -> AsyncIterator[MicroBatcher]:
+    """The queue of a running service; its loop stops at the end, as at SIGTERM."""
+    batcher = MicroBatcher(engine, Batching(**changes))
+    loop = asyncio.create_task(batcher.serve())
+    try:
+        # A text that never comes is a failure, not a test that hangs.
+        async with asyncio.timeout(5):
+            yield batcher
+    finally:
+        loop.cancel()
+        await asyncio.wait({loop})
+
+
+async def outcomes(futures: Iterable[asyncio.Future[str]]) -> list[object]:
+    """Each text, or the type of the error instead of it."""
+    done = await asyncio.gather(*futures, return_exceptions=True)
+    return [type(item) if isinstance(item, BaseException) else item for item in done]
+
+
+def total(metric: str) -> float:
+    return REGISTRY.get_sample_value(f"{metric}_total") or 0.0
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_batch_has_the_piece_that_waits_longest_and_the_most_audio(seed):
+    rng = np.random.default_rng(seed)
+    seconds = [int(s) for s in rng.integers(1, 31, size=int(rng.integers(1, 200)))]
+    limit = float(rng.choice([30.0, 120.0, 480.0]))
+    items = int(rng.choice([1, 4, 64]))
+
+    batch = next_batch(seconds, limit, items)
+
+    def fits(pieces: list[int]) -> bool:
+        longest = max(seconds[i] for i in pieces)
+        return len(pieces) <= items and len(pieces) * longest <= limit
+
+    assert 0 in batch
+    assert fits(batch)
+    # The fullest of all batches of neighbours in length: nothing else is as close.
+    order = sorted(range(len(seconds)), key=lambda i: seconds[i], reverse=True)
+    others = [
+        order[first:last]
+        for first in range(len(order))
+        for last in range(first + 1, min(first + items, len(order)) + 1)
+        if 0 in order[first:last] and fits(order[first:last])
+    ]
+    audio = [sum(seconds[i] for i in pieces) for pieces in others]
+    assert sum(seconds[i] for i in batch) == max(audio)
+
+
+def test_a_piece_longer_than_the_limit_gets_a_batch_of_its_own():
+    assert next_batch([50.0, 10.0, 10.0], 40.0, 64) == [0]
+
+
+def test_close_lengths_share_a_batch():
+    assert next_batch([1.0, 29.0, 1.1, 28.5, 0.9], 6.0, 64) == [2, 0, 4]
+    assert next_batch([29.0, 1.0, 1.1, 28.5, 0.9], 60.0, 64) == [0, 3]
+
+
+async def test_a_lone_short_record_is_computed_as_gigaam_computes_it():
+    async with serving(Card()) as batcher:
+        assert await outcomes(batcher.submit([chunk(2)])) == ["exact 2"]
+
+
+async def test_records_of_many_requests_share_a_batch_and_get_their_own_texts():
+    card = Card()
+    async with serving(card) as batcher:
+        requests = [batcher.submit([chunk(seconds)]) for seconds in (1, 3, 2)]
+
+        texts = [await outcomes(request) for request in requests]
+
+    assert texts == [["shared 1"], ["shared 3"], ["shared 2"]]
+    assert card.calls == [("shared", [1, 3, 2])]
+
+
+async def test_only_a_doubtful_text_is_computed_again_alone():
+    card = Card(doubts=[2])
+    checked, corrected = total("asr_checked_pieces"), total("asr_corrected_pieces")
+    async with serving(card) as batcher:
+        texts = await outcomes(batcher.submit([chunk(1), chunk(2), chunk(3)]))
+
+    assert texts == ["shared 1", "alone 2", "shared 3"]
+    assert card.calls == [("shared", [1, 2, 3]), ("alone", [2])]
+    assert total("asr_checked_pieces") == checked + 1
+    assert total("asr_corrected_pieces") == corrected + 1
+
+
+async def test_nobody_waits_for_the_check_of_a_doubtful_text():
+    card = Card(doubts=[2], holds=["alone"])
+    async with serving(card) as batcher:
+        sure, doubtful = batcher.submit([chunk(1), chunk(2)])
+        await card.started.wait()
+
+        assert await sure == "shared 1"
+        assert await outcomes(batcher.submit([chunk(4)])) == ["exact 4"]
+        assert not doubtful.done()
+
+        card.go.set()
+        assert await doubtful == "alone 2"
+
+
+async def test_the_piece_that_waits_longest_goes_first_with_those_like_it():
+    card = Card(holds=["exact"])
+    async with serving(card, max_batch_seconds=20) as batcher:
+        futures = batcher.submit([chunk(5)])
+        await card.started.wait()
+        futures += batcher.submit(map(chunk, (4, 10, 3.6, 9.5, 4, 10, 3.2, 3.9)))
+        card.go.set()
+        await outcomes(futures)
+
+    assert card.calls == [
+        ("exact", [5]),
+        ("shared", [4, 3.6, 4, 3.2, 3.9]),
+        ("shared", [10, 9.5]),
+        ("exact", [10]),
+    ]
+
+
+async def test_batches_of_a_long_record_stay_whole_and_everybody_takes_turns():
+    """Nobody waits behind hours of somebody's audio: not a short record, not a longer
+    one that came later."""
+    card = Card(holds=["exact"])
+    async with serving(card, max_batch_items=2) as batcher:
+        futures = batcher.submit([chunk(1)])
+        await card.started.wait()
+        futures += batcher.submit_long(
+            [[chunk(20), chunk(9), chunk(25)], [chunk(21)], [chunk(22)]]
+        )
+        futures += batcher.submit_long([[chunk(7)]])
+        futures += batcher.submit([chunk(3)] * 4)
+        card.go.set()
+        await outcomes(futures)
+
+    assert card.calls == [
+        ("exact", [1]),
+        ("shared", [3, 3]),
+        ("exact", [20, 9, 25]),
+        ("shared", [3, 3]),
+        ("exact", [7]),
+        ("exact", [21]),
+        ("exact", [22]),
+    ]
+
+
+async def test_two_batches_are_on_their_way_at_once():
+    """One heard, one searched (engine.py); the next one waits for a turn."""
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        futures = batcher.submit_long([[chunk(20)], [chunk(21)], [chunk(22)]])
+        await card.started.wait()
+        await asyncio.sleep(0.01)
+
+        assert card.calls == [("exact", [20]), ("exact", [21])]
+
+        card.go.set()
+        assert await outcomes(futures) == ["exact 20", "exact 21", "exact 22"]
+
+
+async def test_a_batch_of_a_long_record_runs_whole_while_anyone_needs_it():
+    """Without one of its pieces it would be another batch, so another rounding."""
+    card = Card()
+    async with serving(card) as batcher:
+        *unneeded, needed = batcher.submit_long(
+            [[chunk(20), chunk(21)], [chunk(22), chunk(23)]]
+        )
+        for text in unneeded:
+            text.cancel()
+
+        assert await needed == "exact 23"
+
+    assert card.calls == [("exact", [22, 23])]
+
+
+async def test_a_long_record_without_speech_has_no_texts():
+    card = Card()
+    async with serving(card) as batcher:
+        assert batcher.submit_long([]) == []
+        for _ in range(2):
+            assert await outcomes(batcher.submit([chunk(2)])) == ["exact 2"]
+
+
+async def test_a_short_record_nobody_needs_leaves_the_queue():
+    card = Card()
+    async with serving(card) as batcher:
+        gone, needed = batcher.submit([chunk(1), chunk(2)])
+        gone.cancel()
+
+        assert await needed == "exact 2"
+
+    assert card.calls == [("exact", [2])]
+
+
+async def test_a_doubtful_text_nobody_needs_is_not_checked():
+    card = Card(doubts=[1, 2], holds=["shared"])
+    async with serving(card) as batcher:
+        gone, needed = batcher.submit([chunk(1), chunk(2)])
+        await card.started.wait()
+        gone.cancel()
+        card.go.set()
+
+        assert await needed == "alone 2"
+
+    assert card.calls == [("shared", [1, 2]), ("alone", [2])]
+
+
+@pytest.mark.parametrize("long", [False, True])
+async def test_one_bad_piece_does_not_fail_the_others(long):
+    pieces = [chunk(1), chunk(3), chunk(5)]
+    async with serving(Card(bad=[3])) as batcher:
+        futures = batcher.submit_long([pieces]) if long else batcher.submit(pieces)
+
+        assert await outcomes(futures) == ["alone 1", PieceFailed, "alone 5"]
+        assert await outcomes(batcher.submit([chunk(2)])) == ["exact 2"]
+        assert not batcher.lost
+
+
+async def test_a_card_that_fails_on_silence_too_is_lost():
+    async with serving(Card(bad=None)) as batcher:
+        futures = batcher.submit([chunk(1), chunk(2)])
+        futures += batcher.submit_long([[chunk(20)]])
+
+        assert await outcomes(futures) == [ModelLost] * 3
+        assert batcher.lost
+        with pytest.raises(ModelLost):
+            batcher.submit([chunk(1)])
+
+
+@pytest.mark.parametrize("kind", ["exact", "shared", "alone"])
+async def test_a_card_that_hangs_is_lost(kind):
+    card = Card(doubts=[1, 2], holds=[kind])
+    async with serving(card, batch_timeout=0.02) as batcher:
+        futures = batcher.submit(
+            [chunk(1)] if kind == "exact" else [chunk(1), chunk(2)]
+        )
+
+        assert set(await outcomes(futures)) == {ModelLost}
+        assert batcher.lost
+
+
+async def test_there_is_room_again_once_enough_texts_are_written():
+    card = Card(holds=["shared"])
+    async with serving(card, max_queue_seconds=3) as batcher:
+        await batcher.room()
+        futures = batcher.submit([chunk(1), chunk(2)])
+        room = asyncio.create_task(batcher.room())
+        await card.started.wait()
+        assert not room.done()
+
+        card.go.set()
+        await room
+
+        assert await outcomes(futures) == ["shared 1", "shared 2"]
+        assert REGISTRY.get_sample_value("asr_queue_seconds") == 0
+
+
+async def test_a_client_that_leaves_makes_room():
+    card = Card(holds=["exact"])
+    async with serving(card, max_queue_seconds=3) as batcher:
+        (text,) = batcher.submit([chunk(3)])
+        await card.started.wait()
+
+        text.cancel()
+
+        await batcher.room()
+
+
+async def test_stopping_cancels_every_text_the_service_owes():
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        futures = batcher.submit([chunk(1)]) + batcher.submit_long([[chunk(20)]])
+        await card.started.wait()
+
+    assert all(future.cancelled() for future in futures)
+    assert not batcher.lost
+
+
+async def test_failures_are_shown_as_zero_before_the_first_one():
+    """Prometheus sees a rise only in a series it saw before (deploy/alerts.yaml)."""
+    BATCH_FAILURES.clear()
+
+    MicroBatcher(FakeEngine(), Batching())
+
+    for kind in ("shared", "exact", "alone"):
+        labels = {"kind": kind}
+        assert REGISTRY.get_sample_value("asr_batch_failures_total", labels) == 0

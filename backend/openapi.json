@@ -1,0 +1,686 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "asr",
+    "version": "1"
+  },
+  "paths": {
+    "/api/asr/v1/audio/transcriptions": {
+      "post": {
+        "tags": [
+          "transcriptions"
+        ],
+        "summary": "Transcribe a record (OpenAI-compatible)",
+        "description": "The text of one record, as gigaam's transcribe() or transcribe_longform().",
+        "operationId": "transcribe_api_asr_v1_audio_transcriptions_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/TranscriptionForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "json, verbose_json: an object. text, srt: text/plain. vtt: text/vtt. stream=true: server-sent events, each a JSON object in `data`; while the model works, an event or a `: ping` comment comes at least every 2 s. A failure after the start is an `error` event with the Problem Details inside.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Transcription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscription"
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/vtt": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/event-stream": {
+                "itemSchema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "string",
+                      "contentMediaType": "application/json",
+                      "contentSchema": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/TextDelta"
+                          },
+                          {
+                            "$ref": "#/components/schemas/TextDone"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Failure"
+                          }
+                        ],
+                        "discriminator": {
+                          "propertyName": "type"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "asr.LANGUAGE_UNKNOWN",
+                            "common.BAD_REQUEST",
+                            "common.VALIDATION"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "common.UNAUTHENTICATED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "common.FORBIDDEN"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Content Too Large",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "asr.AUDIO_TOO_LONG",
+                            "common.CONTENT_TOO_LARGE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "asr.AUDIO_UNSUPPORTED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Content",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "asr.AUDIO_UNREADABLE",
+                            "asr.FILE_INFECTED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "common.INTERNAL"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "common.OVERLOADED",
+                            "common.UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": [
+              "asr.transcribe"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "description": "A short JWT from the gateway, or the model gateway's key",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Failure": {
+        "description": "The last event of a failed stream: the openai SDK raises with `error`.",
+        "properties": {
+          "type": {
+            "const": "error",
+            "default": "error",
+            "title": "Type",
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/OpenAIError"
+          },
+          "problem": {
+            "$ref": "#/components/schemas/Problem"
+          }
+        },
+        "required": [
+          "error",
+          "problem"
+        ],
+        "title": "Failure",
+        "type": "object"
+      },
+      "FieldIssue": {
+        "description": "One wrong field: its path, such as \"language\", and why, such as \"missing\".",
+        "properties": {
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "issue": {
+            "title": "Issue",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "issue"
+        ],
+        "title": "FieldIssue",
+        "type": "object"
+      },
+      "Format": {
+        "enum": [
+          "json",
+          "text",
+          "verbose_json",
+          "srt",
+          "vtt"
+        ],
+        "type": "string"
+      },
+      "OpenAIError": {
+        "description": "The error as OpenAI clients read it: the openai SDK raises with it.",
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "param": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Param"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "type",
+          "param",
+          "code"
+        ],
+        "title": "OpenAIError",
+        "type": "object"
+      },
+      "Problem": {
+        "properties": {
+          "type": {
+            "default": "about:blank",
+            "title": "Type",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "params": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Params",
+            "type": "object"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/FieldIssue"
+            },
+            "title": "Errors",
+            "type": "array"
+          },
+          "requestId": {
+            "title": "Requestid",
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/OpenAIError"
+          }
+        },
+        "required": [
+          "title",
+          "status",
+          "code",
+          "params",
+          "errors",
+          "requestId",
+          "error"
+        ],
+        "title": "Problem",
+        "type": "object"
+      },
+      "Segment": {
+        "description": "A piece the model heard: up to 30 s, cut by the voice detector.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "end": {
+            "title": "End",
+            "type": "number"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "start",
+          "end",
+          "text"
+        ],
+        "title": "Segment",
+        "type": "object"
+      },
+      "TextDelta": {
+        "description": "New text: a segment, after a space if it is not the first.",
+        "properties": {
+          "type": {
+            "const": "transcript.text.delta",
+            "default": "transcript.text.delta",
+            "title": "Type",
+            "type": "string"
+          },
+          "delta": {
+            "title": "Delta",
+            "type": "string"
+          }
+        },
+        "required": [
+          "delta"
+        ],
+        "title": "TextDelta",
+        "type": "object"
+      },
+      "TextDone": {
+        "description": "The whole text: the deltas joined.",
+        "properties": {
+          "type": {
+            "const": "transcript.text.done",
+            "default": "transcript.text.done",
+            "title": "Type",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "text",
+          "usage"
+        ],
+        "title": "TextDone",
+        "type": "object"
+      },
+      "Transcription": {
+        "description": "response_format json.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "text",
+          "usage"
+        ],
+        "title": "Transcription",
+        "type": "object"
+      },
+      "TranscriptionForm": {
+        "additionalProperties": false,
+        "description": "OpenAI's fields; `timestamp_granularities[]` keeps OpenAI's form name.",
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "The audio file: WAV, MP3, OGG, FLAC, MP4 (M4A) or WebM. Its type is read from its first bytes; its name and Content-Type are not trusted.",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          },
+          "model": {
+            "description": "The name the client routes by. The service runs one model.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Model",
+            "type": "string"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "pattern": "^auto$|^[a-z]{2}(-[a-z]{2})*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The language of the speech, such as ru or kk. Unset: the service's default. A named language is more exact than auto.",
+            "title": "Language"
+          },
+          "response_format": {
+            "$ref": "#/components/schemas/Format",
+            "default": "json"
+          },
+          "stream": {
+            "default": false,
+            "description": "Server-sent events: transcript.text.delta as segments are ready, then transcript.text.done. Only with json or text.",
+            "title": "Stream",
+            "type": "boolean"
+          },
+          "temperature": {
+            "default": 0.0,
+            "description": "Only 0: decoding is greedy.",
+            "maximum": 0.0,
+            "minimum": 0.0,
+            "title": "Temperature",
+            "type": "number"
+          },
+          "prompt": {
+            "default": "",
+            "description": "Not supported: only empty.",
+            "maxLength": 0,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "chunking_strategy": {
+            "anyOf": [
+              {
+                "const": "auto",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only auto: a record over 30 s is cut by the voice detector.",
+            "title": "Chunking Strategy"
+          },
+          "timestamp_granularities[]": {
+            "description": "Only segment: verbose_json has segments; words are not timed.",
+            "items": {
+              "const": "segment",
+              "type": "string"
+            },
+            "title": "Timestamp Granularities[]",
+            "type": "array"
+          }
+        },
+        "required": [
+          "file",
+          "model"
+        ],
+        "title": "TranscriptionForm",
+        "type": "object"
+      },
+      "Usage": {
+        "description": "Seconds of audio heard: what LiteLLM counts.",
+        "properties": {
+          "type": {
+            "const": "duration",
+            "default": "duration",
+            "title": "Type",
+            "type": "string"
+          },
+          "seconds": {
+            "title": "Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "title": "Usage",
+        "type": "object"
+      },
+      "VerboseTranscription": {
+        "description": "response_format verbose_json. `language` is the tag the model got.",
+        "properties": {
+          "task": {
+            "const": "transcribe",
+            "default": "transcribe",
+            "title": "Task",
+            "type": "string"
+          },
+          "language": {
+            "title": "Language",
+            "type": "string"
+          },
+          "duration": {
+            "title": "Duration",
+            "type": "number"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "segments": {
+            "items": {
+              "$ref": "#/components/schemas/Segment"
+            },
+            "title": "Segments",
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "language",
+          "duration",
+          "text",
+          "segments",
+          "usage"
+        ],
+        "title": "VerboseTranscription",
+        "type": "object"
+      }
+    }
+  }
+}

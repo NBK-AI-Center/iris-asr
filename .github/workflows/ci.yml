@@ -1,0 +1,73 @@
+# Checks each change to main and each pull request, as the project's own checks do: the
+# format, the linter, the types, the layers, known vulnerabilities in the packages, the API
+# contract and the tests. Each Monday it checks main again, for vulnerabilities found since.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays, 03:00 UTC
+permissions: {}
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tests decode audio of every format with ffmpeg, as the service does.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13" # the one backend/Dockerfile uses
+          enable-cache: false
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Format
+        run: uv run ruff format --check
+
+      - name: Lint
+        run: uv run ruff check
+
+      - name: Types
+        run: uv run mypy
+
+      - name: Layers
+        run: uv run lint-imports
+
+      # Known vulnerabilities in every package of uv.lock, checked by hash without installing.
+      # Left out: gigaam, which comes from git at one commit and has no package hash, and onnx
+      # and onnxruntime, which are never installed (override-dependencies in pyproject.toml).
+      - name: Vulnerabilities
+        run: |
+          uv export --frozen --quiet --no-emit-project --no-emit-package gigaam \
+            --no-emit-package onnx --no-emit-package onnxruntime --format requirements.txt \
+            --output-file "$RUNNER_TEMP/requirements.txt"
+          uv run pip-audit --requirement "$RUNNER_TEMP/requirements.txt" --require-hashes \
+            --disable-pip --strict --progress-spinner off
+
+      # openapi.json is the contract clients build on: it must say what the code serves.
+      - name: API contract
+        run: |
+          uv run python -m asr.main > "$RUNNER_TEMP/openapi.json"
+          diff -u openapi.json "$RUNNER_TEMP/openapi.json"
+
+      - name: Tests
+        run: uv run pytest

@@ -1,0 +1,86 @@
+# The service's image. A version tag, such as v0.1.0, publishes it as
+# ghcr.io/nbk-ai-center/iris-asr:0.1.0 with a signed record of the commit it was built
+# from. A manual run only builds it: a check before a release.
+name: Image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # push the image
+      id-token: write # sign the record of the build
+      attestations: write # store the record
+    env:
+      IMAGE: ghcr.io/nbk-ai-center/iris-asr
+      PUBLISH: ${{ github.event_name == 'push' }}
+    steps:
+      # PyTorch and CUDA unpack to 5.7 GB. The build holds them twice, once in each stage,
+      # and once more packed for the push. GitHub promises the runner 14 GB of disk, so
+      # tools we do not use go first.
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The image carries the project's version: a tag that names another one stops here.
+      - name: Check the tag
+        if: env.PUBLISH == 'true'
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("backend/pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, backend/pyproject.toml says $version"
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false # a release takes nothing from the shared cache
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=semver,pattern={{version}}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          platforms: linux/amd64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The signed record below says where the image came from. BuildKit's own record
+          # is not signed and would show up as an "unknown/unknown" platform.
+          provenance: false
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: env.PUBLISH == 'true'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # The record goes next to the image. A storage record for the organization's list of
+          # artifacts would need one more permission and adds nothing to the check.
+          create-storage-record: false

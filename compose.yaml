@@ -1,0 +1,71 @@
+# Iris ASR on one GPU server.
+#
+#   cp .env.example .env && chmod 600 .env    # fill it in
+#   docker compose up -d                      # --build makes the image here instead
+#
+# One service per GPU. A second GPU: a copy of "asr" with its own GPU and ports.
+name: iris-asr
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "5"
+
+services:
+  asr:
+    # The image GitHub publishes from each version tag. With --build, compose makes it
+    # from backend/ under the same name.
+    image: ghcr.io/nbk-ai-center/iris-asr:${TAG:?set TAG in .env}
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      # Only secrets and addresses: everything else is code (backend/src/asr/settings/).
+      ASR_API_KEY: ${ASR_API_KEY:?set ASR_API_KEY in .env}
+      ASR_JWKS_URL: ${ASR_JWKS_URL:-}
+      ASR_TOKEN_ISSUER: ${ASR_TOKEN_ISSUER:-}
+      ASR_MODEL_PATH: /model
+      # Both empty: spans go to the log, which is enough for a trial. In production set
+      # both: with an environment named, the service does not start without its collector.
+      DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-}
+    volumes:
+      # The model's Hugging Face folder (ddcnb/Iris-ASR-0.8B), read-only. The image
+      # holds no weights.
+      - ${MODEL_DIR:?set MODEL_DIR in .env}:/model:ro
+    # In the container the API is on 8000 and /metrics on 9464: the image's UVICORN_PORT
+    # and OTEL_EXPORTER_PROMETHEUS_PORT. PUBLISH and METRICS pick the server's ports.
+    ports:
+      # The API speaks plain HTTP: keep it behind your gateway or a TLS proxy.
+      - ${PUBLISH:-127.0.0.1:8000}:8000
+      # Prometheus /metrics for your collector, never public.
+      - ${METRICS:-127.0.0.1:9464}:9464
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]
+    # Nothing is written to disk: uploads stay in memory.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # The model loads and warms up before the port opens.
+      start_period: 5m
+      start_interval: 5s
+    # uvicorn finishes the requests it has for up to 20 s.
+    stop_grace_period: 30s
+    logging: *logging

@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+.coverage
+.import_linter_cache/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

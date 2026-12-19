@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 252" width="960" height="252" role="img" aria-labelledby="title desc">
+<title id="title">How a request goes through Iris ASR</title>
+<desc id="desc">The API decodes the upload with ffmpeg. A recording of up to 30 seconds goes straight to the batch queue; a longer one is first cut by the voice detector, as the base model cuts it. Batches go through the fp16 encoder and the greedy RNN-T search of the whole batch, both on the GPU. A sure piece goes into the transcript; a close call is recomputed alone, as the base model computes it.</desc>
+<defs>
+<marker id="head" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+<path d="M0 0L8 4L0 8Z" fill="#8a9798"/>
+</marker>
+</defs>
+<style>
+text { font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+.title { font-size: 16px; font-weight: 650; fill: #1f2a2b; }
+.legend { font-size: 12px; fill: #54686a; }
+.name { font-size: 14px; font-weight: 650; fill: #1f2a2b; }
+.note { font-size: 11.5px; fill: #54686a; }
+.label { font-size: 11px; fill: #54686a; }
+.arrows path { fill: none; stroke: #8a9798; stroke-width: 1.5; }
+.dots circle { fill: #00897b; }
+@media (prefers-reduced-motion: reduce) { .dots { display: none; } }
+</style>
+<rect x="0.5" y="0.5" width="959" height="251" rx="12" fill="#fcfcfb" stroke="#e3e8e8"/>
+<text class="title" x="20" y="36">How a request goes through Iris ASR</text>
+<rect x="824" y="25" width="12" height="12" rx="3" fill="#e3eeee" stroke="#c4d4d4"/>
+<text class="legend" x="842" y="36">on the GPU</text>
+<g class="arrows"><path d="M160 94H213" marker-end="url(#head)"/><path d="M355 94H408" marker-end="url(#head)"/><path d="M550 94H603" marker-end="url(#head)"/><path d="M745 94H798" marker-end="url(#head)"/><path d="M56 124V202H105.5" marker-end="url(#head)"/><path d="M267.5 202H319V126" marker-end="url(#head)"/><path d="M641 124V202H690.5" marker-end="url(#head)"/><path d="M852.5 202H904V126" marker-end="url(#head)"/></g>
+<g class="dots"><circle r="4"><animateMotion dur="4.5s" begin="-0.3s" repeatCount="indefinite" path="M160 94H800"/></circle><circle r="4"><animateMotion dur="4.5s" begin="-1.8s" repeatCount="indefinite" path="M160 94H800"/></circle><circle r="4"><animateMotion dur="4.5s" begin="-3.3s" repeatCount="indefinite" path="M160 94H800"/></circle><circle r="4"><animateMotion dur="5s" begin="-1s" repeatCount="indefinite" path="M56 124V202H107.5M267.5 202H319V124"/></circle><circle r="4"><animateMotion dur="5s" begin="-3.5s" repeatCount="indefinite" path="M641 124V202H692.5M852.5 202H904V124"/></circle></g>
+<rect x="20" y="64" width="140" height="60" rx="10" fill="#ffffff" stroke="#c4d4d4"/><text class="name" x="90" y="91" text-anchor="middle">API</text><text class="note" x="90" y="108" text-anchor="middle">decodes with ffmpeg</text><rect x="215" y="64" width="140" height="60" rx="10" fill="#ffffff" stroke="#c4d4d4"/><text class="name" x="285" y="91" text-anchor="middle">Batch queue</text><text class="note" x="285" y="108" text-anchor="middle">pieces of many files</text><rect x="410" y="64" width="140" height="60" rx="10" fill="#e3eeee" stroke="#c4d4d4"/><text class="name" x="480" y="91" text-anchor="middle">Encoder</text><text class="note" x="480" y="108" text-anchor="middle">fp16 on the GPU</text><rect x="605" y="64" width="140" height="60" rx="10" fill="#e3eeee" stroke="#c4d4d4"/><text class="name" x="675" y="91" text-anchor="middle">Greedy search</text><text class="note" x="675" y="108" text-anchor="middle">RNN-T, whole batch</text><rect x="800" y="64" width="140" height="60" rx="10" fill="#ffffff" stroke="#c4d4d4"/><text class="name" x="870" y="91" text-anchor="middle">Transcript</text><text class="note" x="870" y="108" text-anchor="middle">json, srt, vtt, stream</text><rect x="107.5" y="176" width="160" height="52" rx="10" fill="#e3eeee" stroke="#c4d4d4"/><text class="name" x="187.5" y="199" text-anchor="middle">Voice detector</text><text class="note" x="187.5" y="216" text-anchor="middle">as in the base model</text><rect x="692.5" y="176" width="160" height="52" rx="10" fill="#e3eeee" stroke="#c4d4d4"/><text class="name" x="772.5" y="199" text-anchor="middle">Recomputed alone</text><text class="note" x="772.5" y="216" text-anchor="middle">as in the base model</text>
+<text class="label" x="187.5" y="86" text-anchor="middle">≤ 30 s</text><text class="label" x="772.5" y="86" text-anchor="middle">sure</text><text class="label" x="64" y="154">&gt; 30 s</text><text class="label" x="649" y="154">close call</text>
+</svg>

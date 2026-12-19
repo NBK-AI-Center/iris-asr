@@ -1,0 +1,159 @@
+"""Apps for tests: no metrics server, no traces kept, no network, a fake engine."""
+
+import asyncio
+import threading
+from collections.abc import AsyncIterator, Callable, Collection
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI
+from pydantic import SecretStr
+
+from asr.api.auth import Gate
+from asr.inference.engine import Chunk, Draft, OpenedModel
+from asr.inference.loader import ModelInfo
+from asr.main import create_app
+from asr.settings import Environment, Settings, Telemetry
+from tests import tiny
+from tests.identity import ISSUER, JWKS_URL, Identity
+
+# Any folder passes the settings check; the fake engine reads nothing from it.
+FOLDER = Path(__file__).parent
+# The model gateway's key in tests: as long as a real one must be.
+API_KEY = "litellm-test-key-0123456789abcdefghijkl"
+# The text of an error may hold anything: no answer and no log may repeat it.
+SECRET = "4400 4300 0000 0000"
+INFO = ModelInfo(
+    weights_sha256="0" * 64,
+    gigaam_commit="323ca6982c2238f9a7dd728e769dce09e1bcb908",
+    heads=("e2e",),
+    languages=tuple(tiny.LANGUAGES),
+)
+_VAD = tiny.vad()
+
+
+def quiet_settings(**changes: Any) -> Settings:
+    """One metrics port per process, so tests run none; no trace is kept."""
+    defaults = {"telemetry": Telemetry(serve_metrics=False, trace_sample_ratio=0)}
+    return Settings(**(defaults | changes))
+
+
+def environment(folder: Path = FOLDER, **changes: Any) -> Environment:
+    values: dict[str, Any] = {
+        "jwks_url": JWKS_URL,
+        "token_issuer": ISSUER,
+        "model_path": folder,
+    }
+    return Environment(**(values | changes))
+
+
+class FakeEngine:
+    """Texts that say which piece they belong to: its language and its length.
+
+    doubts: lengths whose text is not sure in a shared batch. holds: kinds of calls
+    that wait until the test sets go. bad: lengths the model fails on; None: on all.
+    """
+
+    def __init__(
+        self,
+        *,
+        doubts: Collection[float] = (),
+        holds: Collection[str] = (),
+        bad: Collection[float] | None = (),
+    ) -> None:
+        self.doubts, self.holds, self.bad = doubts, holds, bad
+        self.calls: list[tuple[str, list[float]]] = []
+        self.started = asyncio.Event()
+        self.go = asyncio.Event()
+
+    def text(self, kind: str, chunk: Chunk) -> str:
+        return f"{chunk.language}:{chunk.samples.size}"
+
+    async def shared(self, chunks: list[Chunk]) -> list[Draft]:
+        texts = await self._call("shared", chunks)
+        return [
+            Draft(text, sure=chunk.seconds not in self.doubts)
+            for chunk, text in zip(chunks, texts, strict=True)
+        ]
+
+    async def exact(self, chunks: list[Chunk]) -> list[str]:
+        return await self._call("exact", chunks)
+
+    async def alone(self, chunks: list[Chunk]) -> list[str]:
+        return await self._call("alone", chunks)
+
+    async def _call(self, kind: str, chunks: list[Chunk]) -> list[str]:
+        self.calls.append((kind, [chunk.seconds for chunk in chunks]))
+        if kind in self.holds:
+            self.started.set()
+            await self.go.wait()
+        if self.bad is None or any(chunk.seconds in self.bad for chunk in chunks):
+            raise RuntimeError(f"the card is gone, and {SECRET} with it")
+        return [self.text(kind, chunk) for chunk in chunks]
+
+
+class HeldThreads(ThreadPoolExecutor):
+    """A thread that works only once the test lets it go: a long ffmpeg or VAD."""
+
+    def __init__(self) -> None:
+        super().__init__(1)
+        self.started = asyncio.Event()
+        self.go = threading.Event()
+        self.given = 0
+
+    def submit[**P, T](
+        self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[T]:
+        self.given += 1
+        self.started.set()
+
+        def held() -> T:
+            self.go.wait()
+            return fn(*args, **kwargs)
+
+        return super().submit(held)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        self.go.set()
+        super().shutdown(wait, cancel_futures=cancel_futures)
+
+
+def opened(engine: FakeEngine | None = None) -> OpenedModel:
+    return OpenedModel("fake", engine or FakeEngine(), _VAD, INFO)
+
+
+def opener(
+    model: OpenedModel,
+) -> Callable[..., AbstractAsyncContextManager[OpenedModel]]:
+    def open_fake(*_: object) -> AbstractAsyncContextManager[OpenedModel]:
+        return nullcontext(model)
+
+    return open_fake
+
+
+def app_for(
+    settings: Settings | None = None, *, engine: FakeEngine | None = None
+) -> FastAPI:
+    app = create_app(settings or quiet_settings(), environment())
+    app.state.opener = opener(opened(engine))
+    return app
+
+
+@asynccontextmanager
+async def serving(
+    app: FastAPI, identity: Identity, key: str | None = API_KEY
+) -> AsyncIterator[httpx.AsyncClient]:
+    """The app started by its lifespan; tokens are checked with the fake identity's
+    keys, and the model gateway's key opens the door too."""
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(identity.serve)) as keys,
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://asr.test"
+        ) as client,
+    ):
+        app.state.gate = Gate(identity.verifier(keys), SecretStr(key) if key else None)
+        yield client
