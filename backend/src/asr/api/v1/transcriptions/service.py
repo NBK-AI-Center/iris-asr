@@ -78,20 +78,23 @@ class Transcriber:
         if audio.sniff(data[: audio.HEAD_BYTES]) is None:
             raise AudioUnsupported
 
-    async def transcribe(self, data: bytes, language: str) -> AsyncGenerator[Event]:
-        """Waiting while a step runs, pieces' texts in order, then Finished.
+    async def transcribe(
+        self, data: bytes, language: str, *, words: bool = False
+    ) -> AsyncGenerator[Event]:
+        """Waiting while a step runs, pieces' texts in order, then Finished. words:
+        the transcript has the words' times.
 
         A failure raises a DomainError.
         """
-        taking = asyncio.create_task(self._take(data, language))
+        taking = asyncio.create_task(self._take(data, language, words))
         try:
             while not await self._done(taking):
                 yield Waiting()
             queued = taking.result()
-            for index, text in enumerate(queued.texts):
-                while not await self._done(text):
+            for index, said in enumerate(queued.said):
+                while not await self._done(said):
                     yield Waiting()
-                yield Piece(index, text.result())
+                yield Piece(index, said.result().text)
             yield Finished(language, queued.transcript())
         except ModelLost as error:
             raise Unavailable from error
@@ -106,9 +109,9 @@ class Transcriber:
         done, _ = await asyncio.wait({step}, timeout=self.ping_seconds)
         return bool(done)
 
-    async def _take(self, data: bytes, language: str) -> Queued:
+    async def _take(self, data: bytes, language: str, words: bool) -> Queued:
         try:
-            return await self.intake.take(data, language)
+            return await self.intake.take(data, language, words=words)
         except audio.AudioUnsupported as error:
             raise AudioUnsupported from error
         except audio.AudioUnreadable as error:

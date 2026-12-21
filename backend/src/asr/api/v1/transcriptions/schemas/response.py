@@ -34,6 +34,14 @@ class Segment(BaseModel):
     text: str
 
 
+class Word(BaseModel):
+    """A word and when it is said, to a frame of the model: 40 ms."""
+
+    word: str
+    start: float
+    end: float
+
+
 class VerboseTranscription(BaseModel):
     """response_format verbose_json. `language` is the tag the model got."""
 
@@ -42,6 +50,10 @@ class VerboseTranscription(BaseModel):
     duration: float
     text: str
     segments: list[Segment]
+    words: list[Word] = Field(
+        default_factory=list,
+        description="Only with timestamp_granularities[]=word.",
+    )
     usage: Usage
 
 

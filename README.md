@@ -170,7 +170,7 @@ asr-compare base.jsonl iris.jsonl --exact --truth set.jsonl --by language
 A manifest names one recording per line: `{"path": "a.wav", "language": "kk", "text": "the true transcript"}`.
 `asr-compare` prints the share of identical transcripts and the word error rate of both runs by group. It exits
 with 1 if any transcript differs or the error rate grew in any group. The tests check the same in miniature: the
-batched search, the audio decoder and the cut, each against the base model's own.
+batched search and its word times, the audio decoder and the cut, each against the base model's own.
 
 Computing close calls again costs time, and we pay it on purpose. On the 2,263 short recordings of up to 30 s,
 278 pieces (12 %) were computed again, and 2 of them changed. Without that second pass the GPU's work takes 8.0 s
@@ -302,10 +302,31 @@ trace. A million requests make 1.6 GB, so for a long run use compose: it keeps a
 | `model` | Required, as in OpenAI's API. Any name of up to 128 characters: the service runs one model |
 | `language` | `kk`, `ru`, `en` or `auto`, the default. A named language is more exact |
 | `response_format` | `json` (default), `text`, `verbose_json` with timed segments, `srt` or `vtt` |
+| `timestamp_granularities[]` | `segment` or `word`. `verbose_json` always has segments; `word` adds `words` and needs `verbose_json` |
 | `stream` | `true`: server-sent events, with `json` or `text`. While the model works, an event or a `: ping` comes at least every 2 s |
 
-`temperature` (only 0), `prompt` (only empty), `chunking_strategy` (only `auto`) and
-`timestamp_granularities[]` (only `segment`) are accepted for compatibility.
+Word times are seconds from the start of the file, rounded to the millisecond. Each word starts and ends at the
+edge of a model frame, about 40 ms long.
+
+```sh
+curl http://127.0.0.1:8000/api/asr/v1/audio/transcriptions \
+  -H "Authorization: Bearer $ASR_API_KEY" \
+  -F file=@speech.mp3 -F model=iris-asr -F response_format=verbose_json \
+  -F "timestamp_granularities[]=word"
+```
+
+```json
+{"task": "transcribe", "language": "auto", "duration": 4.2, "text": "...",
+ "segments": [{"id": 0, "start": 0.0, "end": 4.2, "text": "..."}],
+ "words": [{"word": "...", "start": 0.24, "end": 0.64}, {"word": "...", "start": 0.72, "end": 1.2}],
+ "usage": {"type": "duration", "seconds": 4.2}}
+```
+
+Three fields take only one value. Any other is a 400 that names the field, so a client never takes it as applied.
+
+- `temperature`: only 0. Decoding is greedy, so a file always gets the same transcript.
+- `prompt`: only empty. The model has no input for a prompt.
+- `chunking_strategy`: only `auto`. A file over 30 s is cut by the voice detector.
 
 Errors are Problem Details (RFC 9457) with OpenAI's `error` object, so OpenAI SDKs raise them as usual. After a
 stream has started, a failure is its last event, `error`. `GET /health/live` and `GET /health/ready` serve the
@@ -417,6 +438,7 @@ records, in short:
 | ADR 0015 | Encoder and search as a conveyor, on threads and CUDA streams of their own |
 | ADR 0016 | No antivirus: an upload is never stored or passed on, and the risk is in parsing it, which signatures do not catch |
 | ADR 0017 | Attention without cuDNN, for the service and the base model alike |
+| ADR 0018 | Word timestamps: the search keeps the frame of every label, and words are timed from those frames as the base model times them |
 
 ## Model and data
 

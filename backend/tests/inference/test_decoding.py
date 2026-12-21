@@ -1,4 +1,5 @@
-"""The batched search: gigaam's labels, and "sure" only when noise changes nothing."""
+"""The batched search: gigaam's labels and their frames, and "sure" only when noise
+changes nothing."""
 
 from collections.abc import Iterator
 from typing import Any
@@ -43,16 +44,20 @@ class Script:
         self.head = _head(table.flatten(0, 1))
 
     @torch.inference_mode()
-    def ours(self, noise: float = NOISE) -> list[Hypothesis]:
+    def ours(self, noise: float = NOISE, *, timed: bool = True) -> list[Hypothesis]:
         frames = project(self.head, self.encoded)
-        return greedy(self.head, frames, self.lengths, self.symbols, noise)
+        return greedy(self.head, frames, self.lengths, self.symbols, noise, timed=timed)
 
     @torch.inference_mode()
     def gigaams(self) -> list[list[int]]:
+        return [labels for labels, _ in self.gigaams_frames()]
+
+    @torch.inference_mode()
+    def gigaams_frames(self) -> list[tuple[list[int], list[int]]]:
+        """gigaam's labels of each piece, and the frame it said each one in."""
         search = RNNTGreedyDecoding(list(LABELS[:BLANK]), None, self.symbols)
-        return [
-            item[1] for item in search.decode(self.head, self.encoded, self.lengths)
-        ]
+        decoded = search.decode(self.head, self.encoded, self.lengths)
+        return [(labels, frames) for _, labels, frames in decoded]
 
     def one_text_only(self, piece: int) -> bool:
         """Whether every path gives the same labels when a tie may go either way: all
@@ -141,6 +146,27 @@ def test_the_labels_are_gigaams(seed):
     assert [hypothesis.labels for hypothesis in script.ours()] == script.gigaams()
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_each_label_is_said_in_gigaams_frame(seed):
+    """The words are timed by these frames."""
+    script = random_script(seed)
+
+    ours = [(hypothesis.labels, hypothesis.frames) for hypothesis in script.ours()]
+
+    assert ours == script.gigaams_frames()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_without_word_times_the_search_keeps_no_frames(seed):
+    """Only a request for word times pays for them: the labels and doubts stay."""
+    script = random_script(seed)
+
+    plain, timed = script.ours(timed=False), script.ours()
+
+    assert [(h.labels, h.sure) for h in plain] == [(h.labels, h.sure) for h in timed]
+    assert all(hypothesis.frames == [] for hypothesis in plain)
+
+
 def test_sure_means_no_other_text_is_possible():
     certain = sure = 0
     for seed in SEEDS:
@@ -182,6 +208,7 @@ def test_a_label_a_frame_earlier_or_later_is_the_same_text(frame, scores):
     (found,) = script.ours()
 
     assert found.labels == [0]
+    assert [(found.labels, found.frames)] == script.gigaams_frames()
     assert found.sure
     assert script.one_text_only(0)
 
@@ -230,4 +257,4 @@ def test_pieces_without_a_frame_have_no_labels():
     script = random_script(2)
     script.lengths *= 0
 
-    assert script.ours() == [Hypothesis([], sure=True)] * PIECES
+    assert script.ours() == [Hypothesis([], [], sure=True)] * PIECES

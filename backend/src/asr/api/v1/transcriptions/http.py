@@ -51,6 +51,7 @@ from asr.api.v1.transcriptions.schemas.response import (
     Transcription,
     Usage,
     VerboseTranscription,
+    Word,
 )
 from asr.inference.transcript import Transcript
 
@@ -170,10 +171,12 @@ async def transcribe(
     finally:
         await form.file.close()
     transcriber.check_type(data)
-    steps = transcriber.transcribe(data, tag)
+    # Only verbose_json takes word, and a stream never carries it.
+    words = "word" in form.timestamp_granularities
+    steps = transcriber.transcribe(data, tag, words=words)
     if form.stream:
         return EventStream(events(steps, request))
-    return render(await last(steps, request), form.response_format)
+    return render(await last(steps, request), form.response_format, words=words)
 
 
 async def read_form(request: Request) -> TranscriptionForm:
@@ -254,7 +257,11 @@ def sse(event: TextDelta | TextDone | Failure) -> bytes:
     return b"data: " + EVENT.dump_json(event) + b"\n\n"
 
 
-def render(finished: service.Finished, response_format: Format) -> Response:
+def render(
+    finished: service.Finished, response_format: Format, *, words: bool = False
+) -> Response:
+    """words: verbose_json lists the words with their times, as OpenAI's does only
+    when asked."""
     transcript = finished.transcript
     usage = Usage(seconds=transcript.duration)
     match response_format:
@@ -267,9 +274,14 @@ def render(finished: service.Finished, response_format: Format) -> Response:
                 duration=transcript.duration,
                 text=transcript.text,
                 segments=segments(transcript),
+                words=[
+                    Word(word=word.text, start=word.start, end=word.end)
+                    for word in transcript.words
+                ],
                 usage=usage,
             )
-            return JSONResponse(verbose.model_dump(mode="json"))
+            hidden = None if words else {"words"}
+            return JSONResponse(verbose.model_dump(mode="json", exclude=hidden))
         case "text":
             return PlainTextResponse(transcript.text)
         case "srt":

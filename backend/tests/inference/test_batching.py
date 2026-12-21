@@ -16,6 +16,7 @@ from asr.inference.batching import (
     next_batch,
 )
 from asr.inference.engine import Chunk
+from asr.inference.transcript import Said
 from asr.settings import Batching
 from tests.apps import FakeEngine
 
@@ -45,10 +46,12 @@ async def serving(engine: FakeEngine, **changes: float) -> AsyncIterator[MicroBa
         await asyncio.wait({loop})
 
 
-async def outcomes(futures: Iterable[asyncio.Future[str]]) -> list[object]:
+async def outcomes(futures: Iterable[asyncio.Future[Said]]) -> list[object]:
     """Each text, or the type of the error instead of it."""
     done = await asyncio.gather(*futures, return_exceptions=True)
-    return [type(item) if isinstance(item, BaseException) else item for item in done]
+    return [
+        type(item) if isinstance(item, BaseException) else item.text for item in done
+    ]
 
 
 def total(metric: str) -> float:
@@ -125,12 +128,12 @@ async def test_nobody_waits_for_the_check_of_a_doubtful_text():
         sure, doubtful = batcher.submit([chunk(1), chunk(2)])
         await card.started.wait()
 
-        assert await sure == "shared 1"
+        assert (await sure).text == "shared 1"
         assert await outcomes(batcher.submit([chunk(4)])) == ["exact 4"]
         assert not doubtful.done()
 
         card.go.set()
-        assert await doubtful == "alone 2"
+        assert (await doubtful).text == "alone 2"
 
 
 async def test_the_piece_that_waits_longest_goes_first_with_those_like_it():
@@ -200,7 +203,7 @@ async def test_a_batch_of_a_long_record_runs_whole_while_anyone_needs_it():
         for text in unneeded:
             text.cancel()
 
-        assert await needed == "exact 23"
+        assert (await needed).text == "exact 23"
 
     assert card.calls == [("exact", [22, 23])]
 
@@ -219,7 +222,7 @@ async def test_a_short_record_nobody_needs_leaves_the_queue():
         gone, needed = batcher.submit([chunk(1), chunk(2)])
         gone.cancel()
 
-        assert await needed == "exact 2"
+        assert (await needed).text == "exact 2"
 
     assert card.calls == [("exact", [2])]
 
@@ -232,7 +235,7 @@ async def test_a_doubtful_text_nobody_needs_is_not_checked():
         gone.cancel()
         card.go.set()
 
-        assert await needed == "alone 2"
+        assert (await needed).text == "alone 2"
 
     assert card.calls == [("shared", [1, 2]), ("alone", [2])]
 

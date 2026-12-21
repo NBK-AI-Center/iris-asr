@@ -109,6 +109,61 @@ async def test_verbose_json_has_the_segments(client, identity):
     }
 
 
+async def test_verbose_json_lists_the_words_when_asked(client, identity):
+    response = await post(
+        client,
+        identity,
+        wav(np.zeros(32_000, np.float32)),
+        language="kk",
+        response_format="verbose_json",
+        form={"timestamp_granularities[]": ["word", "segment"]},
+    )
+
+    body = response.json()
+    assert body["segments"] == [{"id": 0, "start": 0.0, "end": 2.0, "text": "kk:32000"}]
+    assert body["words"] == [{"word": "kk:32000", "start": 0.25, "end": 0.5}]
+
+
+@pytest.mark.parametrize(
+    ("form", "timed"),
+    [
+        ({"timestamp_granularities[]": ["word"]}, True),
+        ({"timestamp_granularities[]": ["segment"]}, False),
+        ({}, False),
+    ],
+)
+async def test_only_a_request_for_words_has_them_timed(identity, form, timed):
+    engine = FakeEngine()
+    async with serving(app_for(engine=engine), identity) as client:
+        response = await post(
+            client, identity, SILENCE, response_format="verbose_json", form=form
+        )
+
+    assert response.status_code == 200
+    assert engine.timed == [timed]
+
+
+async def test_words_of_a_long_record_count_from_its_start(client, identity):
+    response = await post(
+        client,
+        identity,
+        wav(tiny.speech(75.0, seed=75)),
+        response_format="verbose_json",
+        form={"timestamp_granularities[]": ["word"]},
+    )
+
+    body = response.json()
+    assert len(body["segments"]) > 1
+    assert body["words"] == [
+        {
+            "word": segment["text"],
+            "start": round(segment["start"] + 0.25, 3),
+            "end": round(segment["start"] + 0.5, 3),
+        }
+        for segment in body["segments"]
+    ]
+
+
 async def test_text_is_the_text_alone(client, identity):
     response = await post(
         client, identity, SILENCE, language="ru", response_format="text"
@@ -208,9 +263,14 @@ async def test_a_record_shorter_than_one_window_has_an_empty_text(client, identi
         ({"prompt": "names: Iris"}, "prompt", "string_too_long"),
         ({"temperature": "0.4"}, "temperature", "less_than_equal"),
         (
-            {"timestamp_granularities[]": ["word"]},
+            {"timestamp_granularities[]": ["sentence"]},
             "timestamp_granularities[].0",
             "literal_error",
+        ),
+        (
+            {"timestamp_granularities[]": ["word"]},
+            "timestamp_granularities[]",
+            "value_error",
         ),
         (
             {"response_format": "verbose_json", "stream": "true"},
@@ -357,7 +417,9 @@ async def test_pings_come_while_the_model_works(identity):
         def check_type(self, data):
             return None
 
-        async def transcribe(self, data, language) -> AsyncIterator[service.Event]:
+        async def transcribe(
+            self, data, language, *, words
+        ) -> AsyncIterator[service.Event]:
             for _ in range(3):
                 yield service.Waiting()
             yield service.Piece(0, "a")
@@ -445,7 +507,9 @@ async def test_a_client_that_leaves_closes_the_work_at_once(identity):
         def check_type(self, data):
             return None
 
-        async def transcribe(self, data, language) -> AsyncIterator[service.Event]:
+        async def transcribe(
+            self, data, language, *, words
+        ) -> AsyncIterator[service.Event]:
             try:
                 while True:
                     yield service.Waiting()

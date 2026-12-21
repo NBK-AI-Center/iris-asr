@@ -26,25 +26,25 @@ from asr.inference.audio import SAMPLE_RATE, AudioTooLong, Decoder
 from asr.inference.batching import MicroBatcher
 from asr.inference.engine import PIECE_SECONDS, Chunk, OpenedModel, stream_of_its_own
 from asr.inference.segmentation import cut
-from asr.inference.transcript import Record, Transcript, assemble, whole
+from asr.inference.transcript import Record, Said, Transcript, assemble, whole
 from asr.settings import Segmentation, Settings
 
 
 @dataclass(frozen=True, slots=True)
 class Queued:
-    """A record whose pieces are in the queue, and their texts to come."""
+    """A record whose pieces are in the queue, and what they say, to come."""
 
     record: Record
-    texts: list[asyncio.Future[str]]
+    said: list[asyncio.Future[Said]]
 
     def transcript(self) -> Transcript:
-        """The record's result, once every text is there."""
-        return assemble(self.record, [text.result() for text in self.texts])
+        """The record's result, once every piece has said its text."""
+        return assemble(self.record, [item.result() for item in self.said])
 
     def drop(self) -> None:
         """The rest is not needed: the client went away, or a piece failed."""
-        for text in self.texts:
-            text.cancel()
+        for item in self.said:
+            item.cancel()
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,19 +65,25 @@ class Intake:
     # A long record keeps its turn until its pieces are in the queue.
     turns: asyncio.Semaphore
 
-    async def take(self, source: bytes | Path, language: str) -> Queued:
-        """Decodes a file, cuts it and puts its pieces in the queue."""
+    async def take(
+        self, source: bytes | Path, language: str, *, words: bool = False
+    ) -> Queued:
+        """Decodes a file, cuts it and puts its pieces in the queue. words: the
+        model times the words."""
         loop = asyncio.get_running_loop()
         try:
             samples = await loop.run_in_executor(
                 self.short_files, _decode, self.short, source
             )
         except AudioTooLong:
-            return await self._take_long(source, language)
+            return await self._take_long(source, language, words)
         record = whole(samples)
-        return Queued(record, self.batcher.submit(_chunks(record, language)))
+        chunks = _chunks(record, language, words)
+        return Queued(record, self.batcher.submit(chunks))
 
-    async def _take_long(self, source: bytes | Path, language: str) -> Queued:
+    async def _take_long(
+        self, source: bytes | Path, language: str, words: bool
+    ) -> Queued:
         loop = asyncio.get_running_loop()
         async with self.turns:
             await self.batcher.room()
@@ -89,7 +95,7 @@ class Intake:
             )
             record = Record(samples.size / SAMPLE_RATE, pieces)
             size = self.segmentation.fr_batch_size
-            batches = batched(_chunks(record, language), size, strict=False)
+            batches = batched(_chunks(record, language, words), size, strict=False)
             return Queued(record, self.batcher.submit_long(batches))
 
 
@@ -129,5 +135,5 @@ def _decode(decoder: Decoder, source: bytes | Path) -> np.ndarray:
     return decoder.from_bytes(source)
 
 
-def _chunks(record: Record, language: str) -> list[Chunk]:
-    return [Chunk(piece.samples, language) for piece in record.pieces]
+def _chunks(record: Record, language: str, words: bool) -> list[Chunk]:
+    return [Chunk(piece.samples, language, words) for piece in record.pieces]

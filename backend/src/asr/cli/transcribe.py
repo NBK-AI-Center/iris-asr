@@ -166,7 +166,7 @@ async def fast(
 async def _outcome(entry: Entry, intake: Intake) -> Outcome:
     try:
         queued = await intake.take(entry.path, entry.language)
-        await asyncio.gather(*queued.texts)
+        await asyncio.gather(*queued.said)
     except (
         AudioUnsupported,
         AudioUnreadable,

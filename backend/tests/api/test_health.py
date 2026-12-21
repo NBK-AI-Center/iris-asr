@@ -57,7 +57,7 @@ async def test_a_lost_card_fails_both_probes_so_the_pod_starts_again(identity, p
         queued = await app.state.transcriber.intake.take(
             wav(np.zeros(16_000, np.float32)), "kk"
         )
-        await asyncio.wait(queued.texts)
+        await asyncio.wait(queued.said)
         after = await client.get(f"/health/{probe}")
 
     assert before.status_code == 204

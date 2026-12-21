@@ -25,14 +25,18 @@ LONG = wav(tiny.speech(35.0, seed=6))
 def by_gigaam(model: Any, path: Path, vad: Any, rules: Segmentation | None) -> Any:
     """gigaam's own call: transcribe_longform() if there are rules to cut by."""
     if rules is None:
-        return model.transcribe(str(path), language="kk")
+        return model.transcribe(str(path), word_timestamps=True, language="kk")
 
     def probabilities(audio: torch.Tensor) -> np.ndarray:
         found: np.ndarray = vad.speech_probs(audio, rules.vad_batch_size).numpy()
         return found
 
     return model.transcribe_longform(
-        str(path), language="kk", vad=probabilities, **rules.model_dump()
+        str(path),
+        word_timestamps=True,
+        language="kk",
+        vad=probabilities,
+        **rules.model_dump(),
     )
 
 
@@ -42,7 +46,8 @@ def by_gigaam(model: Any, path: Path, vad: Any, rules: Segmentation | None) -> A
 async def test_the_model_hears_a_record_bit_for_bit_as_from_gigaam(
     tmp_path, monkeypatch, seconds, rules
 ):
-    """The same bits in, the same kernels: so the same text out, on any card."""
+    """The same bits in, the same kernels: so the same text and words out, on any
+    card."""
     model, vad = tiny.asr(), tiny.vad()
     path = tmp_path / "record.wav"
     soundfile.write(path, tiny.speech(seconds, seed=75), 16_000, subtype="PCM_16")
@@ -59,8 +64,8 @@ async def test_the_model_hears_a_record_bit_for_bit_as_from_gigaam(
     ):
         engine = TorchEngine(Recognizer(model, noise=0.05), encoder, search, singles)
         async with running(OpenedModel("tiny", engine, vad, INFO), settings) as intake:
-            queued = await intake.take(path, "kk")
-            await asyncio.gather(*queued.texts)
+            queued = await intake.take(path, "kk", words=True)
+            await asyncio.gather(*queued.said)
 
     assert len(theirs) > 1 or rules is None
     for batch, gigaams in zip(heard, theirs, strict=True):
@@ -68,6 +73,11 @@ async def test_the_model_hears_a_record_bit_for_bit_as_from_gigaam(
         assert batch.lengths == gigaams.lengths
         assert batch.languages == gigaams.languages
     assert queued.transcript().text == reference.text
+    # To the millisecond, as transcribe_longform() gives them: transcribe() leaves them.
+    assert reference.words
+    assert [(w.text, w.start, w.end) for w in queued.transcript().words] == [
+        (w.text, round(w.start, 3), round(w.end, 3)) for w in reference.words
+    ]
 
 
 async def test_short_records_share_a_batch():
@@ -82,7 +92,7 @@ async def test_short_records_share_a_batch():
         others = [await intake.take(SHORT, "kk") for _ in range(2)]
         engine.go.set()
         for queued in [*first, *others]:
-            await asyncio.gather(*queued.texts)
+            await asyncio.gather(*queued.said)
 
     assert engine.calls == [
         ("exact", [1.0]),
@@ -107,7 +117,7 @@ async def test_a_long_record_waits_for_room_and_a_short_one_does_not():
 
             engine.go.set()
             for queued in [first, second, await waiting]:
-                await asyncio.gather(*queued.texts)
+                await asyncio.gather(*queued.said)
 
     assert long_files.given == 1
 
@@ -125,7 +135,7 @@ async def test_a_long_record_keeps_its_turn_until_its_pieces_are_in_the_queue():
 
             cutter.go.set()
             for queued in await both:
-                await asyncio.gather(*queued.texts)
+                await asyncio.gather(*queued.said)
 
     assert long_files.given == 2
 
@@ -136,4 +146,4 @@ async def test_the_queue_stops_with_the_block():
         queued = await intake.take(SHORT, "kk")
         await engine.started.wait()
 
-    assert all(text.cancelled() for text in queued.texts)
+    assert all(said.cancelled() for said in queued.said)

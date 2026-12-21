@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from asr.api.auth import Gate
 from asr.inference.engine import Chunk, Draft, OpenedModel
 from asr.inference.loader import ModelInfo
+from asr.inference.transcript import Said, Word
 from asr.main import create_app
 from asr.settings import Environment, Settings, Telemetry
 from tests import tiny
@@ -51,7 +52,8 @@ def environment(folder: Path = FOLDER, **changes: Any) -> Environment:
 
 
 class FakeEngine:
-    """Texts that say which piece they belong to: its language and its length.
+    """Texts that say which piece they belong to: its language and its length. Each
+    text is one word, said from 0.25 s to 0.5 s of its piece, if its words are timed.
 
     doubts: lengths whose text is not sure in a shared batch. holds: kinds of calls
     that wait until the test sets go. bad: lengths the model fails on; None: on all.
@@ -66,6 +68,8 @@ class FakeEngine:
     ) -> None:
         self.doubts, self.holds, self.bad = doubts, holds, bad
         self.calls: list[tuple[str, list[float]]] = []
+        # Whether each piece the model got had its words timed.
+        self.timed: list[bool] = []
         self.started = asyncio.Event()
         self.go = asyncio.Event()
 
@@ -73,26 +77,32 @@ class FakeEngine:
         return f"{chunk.language}:{chunk.samples.size}"
 
     async def shared(self, chunks: list[Chunk]) -> list[Draft]:
-        texts = await self._call("shared", chunks)
+        said = await self._call("shared", chunks)
         return [
-            Draft(text, sure=chunk.seconds not in self.doubts)
-            for chunk, text in zip(chunks, texts, strict=True)
+            Draft(item, sure=chunk.seconds not in self.doubts)
+            for chunk, item in zip(chunks, said, strict=True)
         ]
 
-    async def exact(self, chunks: list[Chunk]) -> list[str]:
+    async def exact(self, chunks: list[Chunk]) -> list[Said]:
         return await self._call("exact", chunks)
 
-    async def alone(self, chunks: list[Chunk]) -> list[str]:
+    async def alone(self, chunks: list[Chunk]) -> list[Said]:
         return await self._call("alone", chunks)
 
-    async def _call(self, kind: str, chunks: list[Chunk]) -> list[str]:
+    async def _call(self, kind: str, chunks: list[Chunk]) -> list[Said]:
         self.calls.append((kind, [chunk.seconds for chunk in chunks]))
+        self.timed += [chunk.words for chunk in chunks]
         if kind in self.holds:
             self.started.set()
             await self.go.wait()
         if self.bad is None or any(chunk.seconds in self.bad for chunk in chunks):
             raise RuntimeError(f"the card is gone, and {SECRET} with it")
-        return [self.text(kind, chunk) for chunk in chunks]
+        said = []
+        for chunk in chunks:
+            text = self.text(kind, chunk)
+            words = (Word(text, 0.25, 0.5),) if chunk.words else ()
+            said.append(Said(text, words))
+        return said
 
 
 class HeldThreads(ThreadPoolExecutor):
