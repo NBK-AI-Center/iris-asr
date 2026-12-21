@@ -2,10 +2,11 @@
 
 A batch costs as much as items x longest item. So a shared batch takes the short record
 that waits longest and others of about its length; what comes meanwhile waits for the
-next batch, a fraction of a second later. Long records go as gigaam's own batches. These
-take turns with the shared ones, and long records with each other: nobody waits behind
-hours of somebody's audio. Two batches are on their way at once: the search finds the
-labels of one while the encoder hears the other (engine.py).
+next batch, a fraction of a second later. Long records go as gigaam's own batches, each
+as soon as it is cut (intake.py). These take turns with the shared ones, and long
+records with each other: nobody waits behind hours of somebody's audio. Two batches
+are on their way at once: the search finds the labels of one while the encoder hears
+the other (engine.py).
 
 A piece whose text rounding could have changed is computed once more, alone, beside the
 batches (engine.py, ADR 0012). So are the pieces of a batch that failed: one bad piece
@@ -19,7 +20,7 @@ import asyncio
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import structlog
@@ -104,6 +105,14 @@ class _Piece:
     draft: str | None = None
 
 
+@dataclass(slots=True, eq=False)
+class LongRecord:
+    """A long record's place in the queue: its batches still to compute, in order.
+    More come while it is cut."""
+
+    batches: deque[list[_Piece]] = field(default_factory=deque)
+
+
 class MicroBatcher:
     """Pieces of many requests in, batches to the model, what each piece says back."""
 
@@ -119,8 +128,8 @@ class MicroBatcher:
         self._room.set()
         self._work = asyncio.Event()
         self._short: list[_Piece] = []
-        # Long records, each with the batches it still waits for.
-        self._long: deque[deque[list[_Piece]]] = deque()
+        # Long records that wait for a batch, in turn.
+        self._long: deque[LongRecord] = deque()
         self._alone: asyncio.Queue[_Piece] = asyncio.Queue()
         # Zero from the start: Prometheus sees a rise only in a series it saw before.
         for kind in ("shared", "exact", "alone"):
@@ -139,15 +148,18 @@ class MicroBatcher:
         return [piece.said for piece in pieces]
 
     def submit_long(
-        self, batches: Iterable[Iterable[Chunk]]
+        self, record: LongRecord, batch: Iterable[Chunk]
     ) -> list[asyncio.Future[Said]]:
-        """A long record as gigaam's own batches: each is computed as it is."""
-        record = deque([self._promise(chunk) for chunk in batch] for batch in batches)
-        # A silent record has no pieces.
-        if record:
-            self._long.append(record)
+        """The next of gigaam's own batches of a long record: it is computed as it is,
+        after the record's batches before it."""
+        pieces = [self._promise(chunk) for chunk in batch]
+        if pieces:
+            # A record waits in turn only while it has a batch to compute.
+            if not record.batches:
+                self._long.append(record)
+            record.batches.append(pieces)
             self._work.set()
-        return [piece.said for batch in record for piece in batch]
+        return [piece.said for piece in pieces]
 
     async def serve(self) -> None:
         """The loop of the process: runs until cancelled, or until the card is lost."""
@@ -231,8 +243,8 @@ class MicroBatcher:
     def _next_long(self) -> list[_Piece]:
         """A batch of the long record whose turn it is."""
         record = self._long.popleft()
-        batch = record.popleft()
-        if record:
+        batch = record.batches.popleft()
+        if record.batches:
             self._long.append(record)
         return batch
 

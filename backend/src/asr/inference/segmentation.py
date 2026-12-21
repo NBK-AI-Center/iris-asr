@@ -1,25 +1,32 @@
 """Records longer than 30 s are cut by the gigaam VAD, as transcribe_longform cuts them.
 
-gigaam.vad_utils.segment_audio_file reads a file and cuts it. Here the audio is
-already decoded, so the same steps run on the samples: the same VAD, the same
-thresholds and the same rules for merging, padding and splitting.
-tests/inference/test_segmentation.py checks that both give the same boundaries.
+gigaam.vad_utils.segment_audio_file reads a whole file, then cuts it. Here the cut
+follows the decoder. The VAD hears a record in calls of vad_batch_size windows of 10 s,
+each window on its own, so it can hear a record block by block as it is decoded: the
+very calls it makes on the whole record, with the same samples and shapes, so the same
+bits. A piece is given as soon as no later audio can change it: a pause longer than
+merge_gap has closed it, and its padding is decoded. The rules of the cut are those of
+segment_audio_file, line by line; tests/inference/test_segmentation.py checks that both
+give the same boundaries.
 """
 
+import math
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
 
 import numpy as np
 import torch
-from gigaam.vad_utils import _min_prob_cuts, speech_timestamps
+from gigaam.vad_utils import _min_prob_cuts
 
 from asr.inference.audio import SAMPLE_RATE
 from asr.settings import Segmentation
 
-# Tolerances of gigaam.vad_utils.segment_audio_file.
+# Tolerances of gigaam.vad_utils.segment_audio_file and speech_timestamps.
 EPSILON = 1e-9
 INNER_MARGIN = 1e-3
+
+type Bounds = tuple[float, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,60 +38,210 @@ class Piece:
     end: float
 
 
-def cut(samples: np.ndarray, vad: Any, rules: Segmentation) -> list[Piece]:
-    """The pieces of a long record. Silence gives no pieces."""
-    audio = torch.from_numpy(samples)
-    probs = vad.speech_probs(audio, batch_size=rules.vad_batch_size).numpy()
-    return [
-        Piece(audio[round(s * SAMPLE_RATE) : round(e * SAMPLE_RATE)].numpy(), s, e)
-        for s, e in boundaries(probs, vad.step_sec, samples.size / SAMPLE_RATE, rules)
-    ]
+class Cut:
+    """A long record cut as it is decoded. Silence gives no pieces.
+
+    heard() takes the samples decoded so far: the VAD hears the next block they
+    complete, and the pieces it settles come back. end() takes the whole record and
+    gives the rest of its pieces.
+    """
+
+    def __init__(self, vad: Any, rules: Segmentation) -> None:
+        self._vad = vad
+        self._rules = rules
+        self._cutter = Cutter(vad.step_sec, rules)
+        self._block, self._overlap = _blocks(vad, rules.vad_batch_size)
+        self._heard = 0
+
+    def wants(self, decoded: int) -> bool:
+        """Whether so many decoded samples complete the next call of the VAD."""
+        return self._block > 0 and decoded >= self._next_end()
+
+    def heard(self, samples: np.ndarray) -> list[Piece]:
+        """The pieces settled by the samples decoded so far, after those given."""
+        if self.wants(samples.size):
+            self._listen(samples)
+        return self._pieces(samples, self._cutter.settled(samples.size / SAMPLE_RATE))
+
+    def end(self, samples: np.ndarray) -> list[Piece]:
+        """The rest of the pieces of the whole record."""
+        while self.wants(samples.size):
+            self._listen(samples)
+        # The last call of speech_probs on the whole record: a batch of fewer
+        # windows, then the tail.
+        rest = samples[self._heard * self._block :]
+        self._cutter.feed(self._probabilities(rest))
+        return self._pieces(samples, self._cutter.finish(samples.size / SAMPLE_RATE))
+
+    def _listen(self, samples: np.ndarray) -> None:
+        """The VAD on the next block, as speech_probs hears it in the whole record."""
+        block = samples[self._heard * self._block : self._next_end()]
+        self._cutter.feed(self._probabilities(block))
+        self._heard += 1
+
+    def _next_end(self) -> int:
+        return (self._heard + 1) * self._block + self._overlap
+
+    def _probabilities(self, samples: np.ndarray) -> np.ndarray:
+        found: np.ndarray = self._vad.speech_probs(
+            torch.from_numpy(samples), batch_size=self._rules.vad_batch_size
+        ).numpy()
+        return found
+
+    @staticmethod
+    def _pieces(samples: np.ndarray, bounds: list[Bounds]) -> list[Piece]:
+        return [
+            Piece(samples[round(s * SAMPLE_RATE) : round(e * SAMPLE_RATE)], s, e)
+            for s, e in bounds
+        ]
 
 
-def boundaries(
-    probs: np.ndarray, step_sec: float, total: float, rules: Segmentation
-) -> list[tuple[float, float]]:
-    """Start and end of each piece: the steps of segment_audio_file, line by line."""
-    speech = speech_timestamps(
-        probs,
-        step_sec,
-        total,
-        rules.threshold,
-        rules.neg_threshold,
-        rules.min_speech_duration,
-        rules.min_silence_duration,
-    )
-    limit = rules.strict_limit_duration
-    inner = limit - max(2 * rules.pad, rules.merge_gap) - INNER_MARGIN
-    margin = 0.1 * limit
+def _blocks(vad: Any, batch_size: int) -> tuple[int, int]:
+    """Samples between two calls of the VAD on a long record, and the samples a call
+    takes past its block: the window of the STFT outruns its hop.
 
-    segs: list[tuple[float, float]] = []
-    for start, end in speech:
-        cuts = _min_prob_cuts(start, end, probs, 1 / step_sec, inner, margin)
-        edges = [start, *cuts, end]
-        segs += list(pairwise(edges))
+    speech_probabilities gives each call the features of its own samples only if the
+    STFT is not centred and its window is n_fft; otherwise every call reads features of
+    the whole record, and the VAD hears the record once it is whole: (0, 0).
+    """
+    features = vad.preprocessor
+    if features.center or features.n_fft != features.win_length:
+        return 0, 0
+    subsampling = vad.cfg.encoder.subsampling_factor
+    step = subsampling * features.hop_length
+    window = round(vad.cfg.vad.window_sec * SAMPLE_RATE / step) * subsampling
+    block: int = batch_size * window * features.hop_length
+    overlap: int = features.n_fft - features.hop_length
+    return block, overlap
 
+
+class Cutter:
+    """The steps of segment_audio_file on probabilities that come block by block.
+
+    feed() runs the hysteresis of speech_timestamps over the next probabilities;
+    settled() gives the pieces no later probability can change; finish() gives the rest
+    once the record has ended. Their pieces together are segment_audio_file's.
+    """
+
+    def __init__(self, step_sec: float, rules: Segmentation) -> None:
+        self._rules = rules
+        # The very expressions of speech_timestamps, so the seconds match to the bit.
+        self._step_sec = step_sec
+        self._steps_per_sec = 1 / step_sec
+        self._min_silence_steps = math.ceil(
+            rules.min_silence_duration / step_sec - 1e-9
+        )
+        self._probs = np.empty(0, np.float32)
+        # speech_timestamps' state, carried from one block to the next.
+        self._triggered = False
+        self._start = 0
+        self._temp_end: int | None = None
+        # Segments of speech that has ended, not yet in a piece given.
+        self._segs: list[Bounds] = []
+
+    def feed(self, probs: np.ndarray) -> None:
+        """The next probabilities of the record, and the speech they end."""
+        rules, first = self._rules, self._probs.size
+        self._probs = np.concatenate((self._probs, probs))
+        for step, prob in enumerate(probs.tolist(), start=first):
+            if prob >= rules.threshold:
+                self._temp_end = None
+                if not self._triggered:
+                    self._triggered, self._start = True, step
+                continue
+            if prob < rules.neg_threshold and self._triggered:
+                if self._temp_end is None:
+                    self._temp_end = step
+                if step - self._temp_end + 1 < self._min_silence_steps:
+                    continue
+                if (self._temp_end - self._start) * self._step_sec > (
+                    rules.min_speech_duration
+                ):
+                    self._speech(
+                        self._seconds(self._start), self._seconds(self._temp_end)
+                    )
+                self._temp_end, self._triggered = None, False
+
+    def settled(self, heard: float) -> list[Bounds]:
+        """Pieces that no later probability can change, after those given before.
+
+        heard: seconds of the record decoded so far. A group of segments is closed
+        once later speech cannot start within merge_gap of its end, and its padded end
+        is decoded: then the whole record cuts it the same way.
+        """
+        # Later speech starts here at the soonest: where the speech going on began,
+        # or past the last probability.
+        later = self._seconds(self._start if self._triggered else self._probs.size)
+        groups = _groups(self._segs, self._rules)
+        given: list[Bounds] = []
+        closed = 0
+        for index, (i, j) in enumerate(groups):
+            last = index == len(groups) - 1
+            if last and later - self._segs[j][1] <= self._rules.merge_gap + EPSILON:
+                break
+            if self._segs[j][1] + self._rules.pad > heard:
+                break
+            given += _split(self._segs, i, j, heard, self._rules)
+            closed = j + 1
+        del self._segs[:closed]
+        return given
+
+    def finish(self, total: float) -> list[Bounds]:
+        """The rest of the pieces, once the record of total seconds has ended."""
+        start = self._seconds(self._start)
+        if self._triggered and total - start > self._rules.min_speech_duration:
+            self._speech(start, total)
+        self._triggered = False
+        pieces: list[Bounds] = []
+        for i, j in _groups(self._segs, self._rules):
+            pieces += _split(self._segs, i, j, total, self._rules)
+        self._segs.clear()
+        return pieces
+
+    def _seconds(self, step: int) -> float:
+        return step / self._steps_per_sec
+
+    def _speech(self, start: float, end: float) -> None:
+        """Speech from start to end, split at the least likely steps if too long."""
+        rules = self._rules
+        limit = rules.strict_limit_duration
+        inner = limit - max(2 * rules.pad, rules.merge_gap) - INNER_MARGIN
+        margin = 0.1 * limit
+        cuts = _min_prob_cuts(
+            start, end, self._probs, self._steps_per_sec, inner, margin
+        )
+        self._segs += pairwise([start, *cuts, end])
+
+
+def _groups(segs: list[Bounds], rules: Segmentation) -> list[list[int]]:
+    """[first, last] segment of each group: pauses within it are at most merge_gap."""
     groups: list[list[int]] = []
     for q in range(len(segs)):
         if groups and segs[q][0] - segs[q - 1][1] <= rules.merge_gap + EPSILON:
             groups[-1][1] = q
         else:
             groups.append([q, q])
+    return groups
 
-    found: list[tuple[float, float]] = []
-    for i, j in groups:
-        start = max(0.0, segs[i][0] - rules.pad)
-        end = min(total, segs[j][1] + rules.pad)
-        k = i
-        while end - start > limit + EPSILON:
-            candidates = []
-            for m in range(k, j):
-                middle = (segs[m][1] + segs[m + 1][0]) / 2
-                if middle - start > limit + EPSILON:
-                    break
-                candidates.append((segs[m + 1][0] - segs[m][1], middle, m))
-            _, middle, m = max(candidates)
-            found.append((start, middle))
-            start, k = middle, m + 1
-        found.append((start, end))
+
+def _split(
+    segs: list[Bounds], i: int, j: int, total: float, rules: Segmentation
+) -> list[Bounds]:
+    """The pieces of one group, padded, split at its longest pauses to fit the limit."""
+    limit = rules.strict_limit_duration
+    found: list[Bounds] = []
+    start = max(0.0, segs[i][0] - rules.pad)
+    end = min(total, segs[j][1] + rules.pad)
+    k = i
+    while end - start > limit + EPSILON:
+        candidates = []
+        for m in range(k, j):
+            middle = (segs[m][1] + segs[m + 1][0]) / 2
+            if middle - start > limit + EPSILON:
+                break
+            candidates.append((segs[m + 1][0] - segs[m][1], middle, m))
+        _, middle, m = max(candidates)
+        found.append((start, middle))
+        start, k = middle, m + 1
+    found.append((start, end))
     return found

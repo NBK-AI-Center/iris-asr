@@ -10,6 +10,7 @@ from prometheus_client import REGISTRY
 
 from asr.inference.batching import (
     BATCH_FAILURES,
+    LongRecord,
     MicroBatcher,
     ModelLost,
     PieceFailed,
@@ -56,6 +57,14 @@ async def outcomes(futures: Iterable[asyncio.Future[Said]]) -> list[object]:
 
 def total(metric: str) -> float:
     return REGISTRY.get_sample_value(f"{metric}_total") or 0.0
+
+
+def submit_long(
+    batcher: MicroBatcher, batches: Iterable[Iterable[Chunk]]
+) -> list[asyncio.Future[Said]]:
+    """A long record cut at once: its batches come one after another."""
+    record = LongRecord()
+    return [said for batch in batches for said in batcher.submit_long(record, batch)]
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -160,10 +169,10 @@ async def test_batches_of_a_long_record_stay_whole_and_everybody_takes_turns():
     async with serving(card, max_batch_items=2) as batcher:
         futures = batcher.submit([chunk(1)])
         await card.started.wait()
-        futures += batcher.submit_long(
-            [[chunk(20), chunk(9), chunk(25)], [chunk(21)], [chunk(22)]]
+        futures += submit_long(
+            batcher, [[chunk(20), chunk(9), chunk(25)], [chunk(21)], [chunk(22)]]
         )
-        futures += batcher.submit_long([[chunk(7)]])
+        futures += submit_long(batcher, [[chunk(7)]])
         futures += batcher.submit([chunk(3)] * 4)
         card.go.set()
         await outcomes(futures)
@@ -179,11 +188,33 @@ async def test_batches_of_a_long_record_stay_whole_and_everybody_takes_turns():
     ]
 
 
+async def test_a_batch_cut_later_waits_its_turn_behind_the_others():
+    """Batches of long records come while the records are cut: each waits in turn."""
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        first, second = LongRecord(), LongRecord()
+        futures = batcher.submit_long(first, [chunk(20)])
+        await card.started.wait()
+        futures += batcher.submit_long(second, [chunk(21)])
+        futures += batcher.submit_long(second, [chunk(22)])
+        futures += batcher.submit_long(first, [chunk(23)])
+        card.go.set()
+
+        assert await outcomes(futures) == [f"exact {s}" for s in (20, 21, 22, 23)]
+
+    assert card.calls == [
+        ("exact", [20]),
+        ("exact", [21]),
+        ("exact", [23]),
+        ("exact", [22]),
+    ]
+
+
 async def test_two_batches_are_on_their_way_at_once():
     """One heard, one searched (engine.py); the next one waits for a turn."""
     card = Card(holds=["exact"])
     async with serving(card) as batcher:
-        futures = batcher.submit_long([[chunk(20)], [chunk(21)], [chunk(22)]])
+        futures = submit_long(batcher, [[chunk(20)], [chunk(21)], [chunk(22)]])
         await card.started.wait()
         await asyncio.sleep(0.01)
 
@@ -197,8 +228,8 @@ async def test_a_batch_of_a_long_record_runs_whole_while_anyone_needs_it():
     """Without one of its pieces it would be another batch, so another rounding."""
     card = Card()
     async with serving(card) as batcher:
-        *unneeded, needed = batcher.submit_long(
-            [[chunk(20), chunk(21)], [chunk(22), chunk(23)]]
+        *unneeded, needed = submit_long(
+            batcher, [[chunk(20), chunk(21)], [chunk(22), chunk(23)]]
         )
         for text in unneeded:
             text.cancel()
@@ -211,7 +242,7 @@ async def test_a_batch_of_a_long_record_runs_whole_while_anyone_needs_it():
 async def test_a_long_record_without_speech_has_no_texts():
     card = Card()
     async with serving(card) as batcher:
-        assert batcher.submit_long([]) == []
+        assert batcher.submit_long(LongRecord(), []) == []
         for _ in range(2):
             assert await outcomes(batcher.submit([chunk(2)])) == ["exact 2"]
 
@@ -244,7 +275,7 @@ async def test_a_doubtful_text_nobody_needs_is_not_checked():
 async def test_one_bad_piece_does_not_fail_the_others(long):
     pieces = [chunk(1), chunk(3), chunk(5)]
     async with serving(Card(bad=[3])) as batcher:
-        futures = batcher.submit_long([pieces]) if long else batcher.submit(pieces)
+        futures = submit_long(batcher, [pieces]) if long else batcher.submit(pieces)
 
         assert await outcomes(futures) == ["alone 1", PieceFailed, "alone 5"]
         assert await outcomes(batcher.submit([chunk(2)])) == ["exact 2"]
@@ -254,7 +285,7 @@ async def test_one_bad_piece_does_not_fail_the_others(long):
 async def test_a_card_that_fails_on_silence_too_is_lost():
     async with serving(Card(bad=None)) as batcher:
         futures = batcher.submit([chunk(1), chunk(2)])
-        futures += batcher.submit_long([[chunk(20)]])
+        futures += submit_long(batcher, [[chunk(20)]])
 
         assert await outcomes(futures) == [ModelLost] * 3
         assert batcher.lost
@@ -304,7 +335,7 @@ async def test_a_client_that_leaves_makes_room():
 async def test_stopping_cancels_every_text_the_service_owes():
     card = Card(holds=["exact"])
     async with serving(card) as batcher:
-        futures = batcher.submit([chunk(1)]) + batcher.submit_long([[chunk(20)]])
+        futures = batcher.submit([chunk(1)]) + submit_long(batcher, [[chunk(20)]])
         await card.started.wait()
 
     assert all(future.cancelled() for future in futures)

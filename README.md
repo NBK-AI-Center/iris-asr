@@ -222,7 +222,9 @@ with open("speech.mp3", "rb") as audio:
 print(result.text)
 ```
 
-With `stream=true` the answer starts at once, and the text comes as server-sent events while the model works:
+With `stream=true` the answer starts at once, and the text comes as server-sent events while the model works. A
+recording over 30 s is cut while ffmpeg still decodes it, so its first text comes before the rest of the file is
+decoded:
 
 ```sh
 curl -N http://127.0.0.1:8000/api/asr/v1/audio/transcriptions \
@@ -329,8 +331,9 @@ Three fields take only one value. Any other is a 400 that names the field, so a 
 - `chunking_strategy`: only `auto`. A file over 30 s is cut by the voice detector.
 
 Errors are Problem Details (RFC 9457) with OpenAI's `error` object, so OpenAI SDKs raise them as usual. After a
-stream has started, a failure is its last event, `error`. `GET /health/live` and `GET /health/ready` serve the
-orchestrator.
+stream has started, a failure is its last event, `error`. The length of a recording is known only as it is
+decoded, so in a stream a file over 3 hours ends with `error` after its first texts. `GET /health/live` and
+`GET /health/ready` serve the orchestrator.
 
 ## Configuration
 
@@ -439,6 +442,7 @@ records, in short:
 | ADR 0016 | No antivirus: an upload is never stored or passed on, and the risk is in parsing it, which signatures do not catch |
 | ADR 0017 | Attention without cuDNN, for the service and the base model alike |
 | ADR 0018 | Word timestamps: the search keeps the frame of every label, and words are timed from those frames as the base model times them |
+| ADR 0019 | A long recording is cut and queued while it is decoded, with the base model's own voice detector calls and batches |
 
 ## Model and data
 
