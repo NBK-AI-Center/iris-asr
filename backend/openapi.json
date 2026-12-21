@@ -352,6 +352,13 @@
         ],
         "type": "string"
       },
+      "Granularity": {
+        "enum": [
+          "segment",
+          "word"
+        ],
+        "type": "string"
+      },
       "OpenAIError": {
         "description": "The error as OpenAI clients read it: the openai SDK raises with it.",
         "properties": {
@@ -603,10 +610,9 @@
             "title": "Chunking Strategy"
           },
           "timestamp_granularities[]": {
-            "description": "Only segment: verbose_json has segments; words are not timed.",
+            "description": "verbose_json always has segments. word adds `words`, each word with its start and end; only with verbose_json.",
             "items": {
-              "const": "segment",
-              "type": "string"
+              "$ref": "#/components/schemas/Granularity"
             },
             "title": "Timestamp Granularities[]",
             "type": "array"
@@ -667,6 +673,14 @@
             "title": "Segments",
             "type": "array"
           },
+          "words": {
+            "description": "Only with timestamp_granularities[]=word.",
+            "items": {
+              "$ref": "#/components/schemas/Word"
+            },
+            "title": "Words",
+            "type": "array"
+          },
           "usage": {
             "$ref": "#/components/schemas/Usage"
           }
@@ -679,6 +693,30 @@
           "usage"
         ],
         "title": "VerboseTranscription",
+        "type": "object"
+      },
+      "Word": {
+        "description": "A word and when it is said, to a frame of the model: 40 ms.",
+        "properties": {
+          "word": {
+            "title": "Word",
+            "type": "string"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "end": {
+            "title": "End",
+            "type": "number"
+          }
+        },
+        "required": [
+          "word",
+          "start",
+          "end"
+        ],
+        "title": "Word",
         "type": "object"
       }
     }

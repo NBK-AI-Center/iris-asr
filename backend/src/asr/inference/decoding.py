@@ -3,7 +3,8 @@
 The search is gigaam's own (decoding.RNNTGreedyDecoding): score a window of frames, take
 the first one that is not blank, move the prediction network on. There each piece goes
 through Python lists; here all pieces move together in tensors, and the CPU looks at the
-card once in STEPS steps.
+card once in STEPS steps. For word times each label keeps the frame that said it, as
+gigaam's token frames do; a batch nobody asked them for skips that copy.
 
 A step is a few dozen small commands, and the CPU takes longer to send each than the
 card to run it. So a step sends only what the next one needs and keeps what it scored;
@@ -35,6 +36,10 @@ class Hypothesis:
     """The labels of one piece, and whether they stay the same in any batch."""
 
     labels: list[int]
+    # The frame each label was said in; empty if the words are not timed. Where the
+    # label might have come a frame earlier or later, that frame may differ from
+    # another batch's by one.
+    frames: list[int]
     sure: bool
 
 
@@ -64,21 +69,42 @@ def project(head: Any, encoded: Tensor) -> Tensor:
 
 
 def greedy(
-    head: Any, frames: Tensor, lengths: Tensor, max_symbols: int, noise: float
+    head: Any,
+    frames: Tensor,
+    lengths: Tensor,
+    max_symbols: int,
+    noise: float,
+    *,
+    timed: bool,
 ) -> list[Hypothesis]:
     """What gigaam's greedy search finds in each row of frames (pieces, frames, width),
     the encoder's output after project().
 
-    noise: how far rounding may move the lead of one label over another.
+    noise: how far rounding may move the lead of one label over another. timed: each
+    label keeps the frame it was said in.
     """
     steps = _walk(head, frames, lengths, max_symbols, noise)
     if steps is None:
-        return [Hypothesis([], sure=True)] * len(frames)
-    said = torch.where(steps.found, steps.token, NOTHING).T.tolist()
+        return [Hypothesis([], [], sure=True)] * len(frames)
+    found = torch.where(steps.found, steps.token, NOTHING)
+    if not timed:
+        said = found.T.tolist()
+        unsure = _doubts(steps, lengths, head.decoder.blank_id, noise).tolist()
+        return [
+            Hypothesis([label for label in row if label != NOTHING], [], sure=not doubt)
+            for row, doubt in zip(said, unsure, strict=True)
+        ]
+    # One copy from the card: the label of each step and the frame it was said in.
+    moved = steps.position + steps.ahead
+    said, when = torch.stack((found, moved)).transpose(1, 2).tolist()
     unsure = _doubts(steps, lengths, head.decoder.blank_id, noise).tolist()
     return [
-        Hypothesis([label for label in row if label != NOTHING], sure=not doubt)
-        for row, doubt in zip(said, unsure, strict=True)
+        Hypothesis(
+            [label for label in row if label != NOTHING],
+            [at for label, at in zip(row, places, strict=True) if label != NOTHING],
+            sure=not doubt,
+        )
+        for row, places, doubt in zip(said, when, unsure, strict=True)
     ]
 
 

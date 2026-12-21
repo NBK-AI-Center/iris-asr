@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,8 @@ from asr.inference.audio import (
     AudioUnreadable,
     AudioUnsupported,
     Decoder,
+    Progress,
+    Stopped,
     file_of,
     sniff,
 )
@@ -184,19 +187,22 @@ def test_ffmpeg_reads_an_upload_from_memory_not_from_a_disk():
         os.fstat(descriptors[0])
 
 
-def test_ffmpeg_runs_below_the_service_and_writes_to_a_file(
-    tmp_path, monkeypatch, source
-):
-    # A stand-in for ffmpeg: its one sample is its own nice value, a moment after start.
-    fake = tmp_path / "ffmpeg"
-    fake.write_text(
-        f"#!{sys.executable}\n"
-        "import os, struct, sys, time\n"
+def fake_ffmpeg(folder: Path, body: str) -> Path:
+    """A stand-in for ffmpeg: a Python script that writes samples to its output."""
+    fake = folder / "ffmpeg"
+    fake.write_text(f"#!{sys.executable}\nimport os, struct, sys, time\n{body}")
+    fake.chmod(0o755)
+    return fake
+
+
+def test_ffmpeg_runs_below_the_service(tmp_path, monkeypatch, source):
+    # Its one sample is its own nice value, a moment after start.
+    fake = fake_ffmpeg(
+        tmp_path,
         "time.sleep(0.2)\n"
         "nice = os.getpriority(os.PRIO_PROCESS, 0)\n"
-        "open(sys.argv[-1], 'wb').write(struct.pack('<f', nice))\n"
+        "sys.stdout.buffer.write(struct.pack('<f', nice))\n",
     )
-    fake.chmod(0o755)
     path = encode(source, tmp_path / "a.flac", "-c:a", "flac")
     monkeypatch.setattr(audio, "FFMPEG", str(fake))
 
@@ -208,17 +214,61 @@ def test_ffmpeg_runs_below_the_service_and_writes_to_a_file(
 
 
 def test_ffmpeg_gets_none_of_the_services_secrets(tmp_path, monkeypatch, source):
-    # A stand-in for ffmpeg: its one sample says whether it sees a variable of ours.
-    fake = tmp_path / "ffmpeg"
-    fake.write_text(
-        f"#!{sys.executable}\n"
-        "import os, struct, sys\n"
+    # Its one sample says whether it sees a variable of ours.
+    fake = fake_ffmpeg(
+        tmp_path,
         "seen = any(name.startswith('ASR_') for name in os.environ)\n"
-        "open(sys.argv[-1], 'wb').write(struct.pack('<f', seen))\n"
+        "sys.stdout.buffer.write(struct.pack('<f', seen))\n",
     )
-    fake.chmod(0o755)
     path = encode(source, tmp_path / "a.flac", "-c:a", "flac")
     monkeypatch.setenv("ASR_API_KEY", "k" * 43)
     monkeypatch.setattr(audio, "FFMPEG", str(fake))
 
     assert DECODER.from_path(path).tolist() == [0.0]
+
+
+def test_samples_come_while_ffmpeg_decodes(tmp_path):
+    """The samples decoded so far, again and again; they never change after."""
+    source = tmp_path / "long.wav"
+    soundfile.write(source, tiny.speech(60.0, seed=4), 44_100, subtype="PCM_16")
+    path = encode(source, tmp_path / "long.flac", "-c:a", "flac")
+    seen: list[np.ndarray] = []
+
+    samples = DECODER.from_path(path, Progress(lambda so_far: seen.append(so_far)))
+
+    assert len(seen) > 1
+    assert [a.size for a in seen] == sorted({a.size for a in seen})
+    for so_far in seen:
+        assert np.shares_memory(so_far, samples)
+        np.testing.assert_array_equal(so_far, samples[: so_far.size])
+    np.testing.assert_array_equal(samples, DECODER.from_path(path))
+
+
+def test_a_stop_ends_the_decode_at_once(tmp_path, monkeypatch, source):
+    # It writes a sample, then would decode for a minute.
+    fake = fake_ffmpeg(
+        tmp_path,
+        "sys.stdout.buffer.write(struct.pack('<f', 0.5))\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(60)\n",
+    )
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    progress = Progress(lambda _: progress.stop.set())
+    path = encode(source, tmp_path / "a.flac", "-c:a", "flac")
+    started = time.monotonic()
+
+    with pytest.raises(Stopped):
+        DECODER.from_path(path, progress)
+
+    assert time.monotonic() - started < 10
+
+
+def test_samples_that_are_not_numbers_never_leave_a_decode_in_progress():
+    samples = tiny.speech(1.0, seed=3).astype(np.float32)
+    samples[100] = np.nan
+    seen: list[np.ndarray] = []
+
+    with pytest.raises(AudioUnreadable):
+        DECODER.from_bytes(wav(samples, subtype="FLOAT"), Progress(seen.append))
+
+    assert seen == []

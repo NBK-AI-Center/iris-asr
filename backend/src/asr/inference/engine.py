@@ -1,4 +1,4 @@
-"""The model on batches of pieces, with the texts gigaam itself would write.
+"""The model on batches of pieces, with the texts and word times gigaam itself gives.
 
 gigaam computes a short record alone (transcribe) and a long one 16 pieces at a time
 (transcribe_longform). On a card fp16 rounds the last bit differently in batches of
@@ -19,7 +19,7 @@ next.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -30,6 +30,7 @@ from typing import Any, Protocol, cast
 import numpy as np
 import torch
 from gigaam.model import LONGFORM_THRESHOLD
+from gigaam.timestamps_utils import compute_frame_shift, frames_to_words
 from gigaam.utils import AudioDataset
 from prometheus_client import Counter
 from torch import Tensor
@@ -38,6 +39,7 @@ from torch.nn.functional import pad
 from asr.inference.audio import SAMPLE_RATE
 from asr.inference.decoding import Hypothesis, greedy, project
 from asr.inference.loader import SERVICE_HEAD, ModelInfo, load_asr, load_vad
+from asr.inference.transcript import Said, Word
 from asr.settings import Settings
 
 # The longest piece the model takes; a longer record is cut (intake.py).
@@ -59,6 +61,8 @@ class Chunk:
 
     samples: np.ndarray
     language: str
+    # Whether its words are timed: only a request that asks for them pays for them.
+    words: bool = False
 
     @property
     def seconds(self) -> float:
@@ -67,9 +71,10 @@ class Chunk:
 
 @dataclass(frozen=True, slots=True)
 class Draft:
-    """A text of a shared batch; not sure if rounding could have changed it."""
+    """What a shared batch wrote for a piece; not sure if rounding could have changed
+    its text."""
 
-    text: str
+    said: Said
     sure: bool
 
 
@@ -80,6 +85,10 @@ class Heard:
     # (pieces, frames, width): the encoder's output as the joint takes it.
     frames: Tensor
     lengths: Tensor
+    # The samples of each piece: over its frames they give how long a frame lasts.
+    samples: list[int]
+    # Whether the words of each piece are timed.
+    words: list[bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,31 +115,37 @@ class Recognizer:
 
     @torch.inference_mode()
     def drafts(self, heard: Heard) -> list[Draft]:
-        """The texts of a shared batch, and whether rounding could have changed them."""
+        """What a shared batch wrote, and whether rounding could have changed it."""
+        found = self._search(heard, self.noise)
         return [
-            Draft(self._text(hypothesis), hypothesis.sure)
-            for hypothesis in self._search(heard, self.noise)
+            Draft(said, hypothesis.sure)
+            for said, hypothesis in zip(self._said(heard, found), found, strict=True)
         ]
 
     @torch.inference_mode()
-    def texts(self, heard: Heard) -> list[str] | None:
-        """The texts of one of gigaam's own batches. None if a choice is so close that
+    def exact(self, heard: Heard) -> list[Said] | None:
+        """What one of gigaam's own batches says. None if a choice is so close that
         only gigaam's own search may make it: gigaam() does."""
         found = self._search(heard, HEAD_NOISE)
         if not all(hypothesis.sure for hypothesis in found):
             return None
-        return [self._text(hypothesis) for hypothesis in found]
+        return self._said(heard, found)
 
     @torch.inference_mode()
-    def gigaam(self, chunks: Sequence[Chunk]) -> list[str]:
+    def gigaam(self, chunks: Sequence[Chunk]) -> list[Said]:
         """A batch as gigaam computes it: the encoder, then gigaam's own search."""
         GIGAAM_SEARCHES.inc()
         encoded, lengths = self._encode(chunks)
-        decoded = self.model._decode(encoded, lengths, lengths)[SERVICE_HEAD]
-        return [text for text, _ in decoded]
+        samples = [chunk.samples.size for chunk in chunks]
+        timed = any(chunk.words for chunk in chunks)
+        decoded = self.model._decode(encoded, lengths, samples, word_timestamps=timed)
+        return [
+            Said(text, _words(words) if chunk.words else ())
+            for chunk, (text, words) in zip(chunks, decoded[SERVICE_HEAD], strict=True)
+        ]
 
     @torch.inference_mode()
-    def alone(self, chunks: Sequence[Chunk]) -> list[str]:
+    def alone(self, chunks: Sequence[Chunk]) -> list[Said]:
         """Each piece as a batch of its own, as transcribe() computes it. The search
         takes them together: its answer does not depend on the neighbours."""
         heard = [self._hear([chunk]) for chunk in chunks]
@@ -143,17 +158,23 @@ class Recognizer:
                 ]
             ),
             torch.cat([piece.lengths for piece in heard]),
+            [chunk.samples.size for chunk in chunks],
+            [chunk.words for chunk in chunks],
         )
         found = self._search(together, HEAD_NOISE)
         return [
-            self._text(hypothesis) if hypothesis.sure else self.gigaam([chunk])[0]
-            for chunk, hypothesis in zip(chunks, found, strict=True)
+            said if hypothesis.sure else self.gigaam([chunk])[0]
+            for chunk, said, hypothesis in zip(
+                chunks, self._said(together, found), found, strict=True
+            )
         ]
 
     def _hear(self, chunks: Sequence[Chunk], *, whole_seconds: bool = False) -> Heard:
         encoded, lengths = self._encode(chunks, whole_seconds=whole_seconds)
         # Only these frames wait for the search: a third of the encoder's output.
-        return Heard(project(self._head, encoded), lengths)
+        samples = [chunk.samples.size for chunk in chunks]
+        words = [chunk.words for chunk in chunks]
+        return Heard(project(self._head, encoded), lengths, samples, words)
 
     def _encode(
         self, chunks: Sequence[Chunk], *, whole_seconds: bool = False
@@ -174,15 +195,40 @@ class Recognizer:
 
     def _search(self, heard: Heard, noise: float) -> list[Hypothesis]:
         symbols = self.model.decodings[SERVICE_HEAD].max_symbols
-        return greedy(self._head, heard.frames, heard.lengths, symbols, noise)
+        timed = any(heard.words)
+        return greedy(
+            self._head, heard.frames, heard.lengths, symbols, noise, timed=timed
+        )
 
     @property
     def _head(self) -> Any:
         return self.model.heads[SERVICE_HEAD]
 
-    def _text(self, hypothesis: Hypothesis) -> str:
+    def _said(self, heard: Heard, found: Sequence[Hypothesis]) -> list[Said]:
+        """Texts, and the words asked for, timed as gigaam times them: a frame lasts
+        the seconds of its piece over the piece's frames."""
         tokenizer = self.model.decodings[SERVICE_HEAD].tokenizer
-        return str(tokenizer.decode(hypothesis.labels))
+        texts = [str(tokenizer.decode(hypothesis.labels)) for hypothesis in found]
+        if not any(heard.words):
+            return [Said(text, ()) for text in texts]
+        said = []
+        for text, hypothesis, samples, length, timed in zip(
+            texts,
+            found,
+            heard.samples,
+            heard.lengths.tolist(),
+            heard.words,
+            strict=True,
+        ):
+            if not timed:
+                said.append(Said(text, ()))
+                continue
+            shift = compute_frame_shift(samples, length)
+            words = frames_to_words(
+                tokenizer, hypothesis.labels, hypothesis.frames, shift
+            )
+            said.append(Said(text, _words(words)))
+        return said
 
 
 class Engine(Protocol):
@@ -191,10 +237,10 @@ class Engine(Protocol):
     async def shared(self, chunks: list[Chunk]) -> list[Draft]:
         """One batch of pieces of any requests."""
 
-    async def exact(self, chunks: list[Chunk]) -> list[str]:
+    async def exact(self, chunks: list[Chunk]) -> list[Said]:
         """One batch of gigaam's own."""
 
-    async def alone(self, chunks: list[Chunk]) -> list[str]:
+    async def alone(self, chunks: list[Chunk]) -> list[Said]:
         """Each piece as a batch of its own."""
 
 
@@ -219,17 +265,17 @@ class TorchEngine:
         heard = await _on(self.encoder, hear, chunks)
         return await _on(self.search, self.recognizer.drafts, heard)
 
-    async def exact(self, chunks: list[Chunk]) -> list[str]:
+    async def exact(self, chunks: list[Chunk]) -> list[Said]:
         heard = await _on(self.encoder, self.recognizer.hear, chunks)
-        texts = await _on(self.search, self.recognizer.texts, heard)
-        if texts is None:
+        said = await _on(self.search, self.recognizer.exact, heard)
+        if said is None:
             # gigaam's search reads the encoder's output, which is gone: the encoder
             # hears the batch again, and the card has no use for these frames.
             del heard
-            texts = await _on(self.encoder, self.recognizer.gigaam, chunks)
-        return texts
+            said = await _on(self.encoder, self.recognizer.gigaam, chunks)
+        return said
 
-    async def alone(self, chunks: list[Chunk]) -> list[str]:
+    async def alone(self, chunks: list[Chunk]) -> list[Said]:
         return await _on(self.singles, self.recognizer.alone, chunks)
 
 
@@ -277,6 +323,11 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
 
 async def _on[A, T](executor: Executor, call: Callable[[A], T], batch: A) -> T:
     return await asyncio.get_running_loop().run_in_executor(executor, call, batch)
+
+
+def _words(words: Iterable[Any]) -> tuple[Word, ...]:
+    """gigaam's words (types.Word) as ours."""
+    return tuple(Word(word.text, word.start, word.end) for word in words)
 
 
 def stream_of_its_own(device: torch.device, *, first: bool = False) -> None:

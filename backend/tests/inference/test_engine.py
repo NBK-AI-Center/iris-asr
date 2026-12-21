@@ -1,8 +1,10 @@
-"""The engine: gigaam's own texts, and honest doubt in batches it would not run."""
+"""The engine: gigaam's own texts and word times, and honest doubt in batches it
+would not run."""
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from asr.inference.engine import (
     open_model,
     peak_memory,
 )
+from asr.inference.transcript import Said, Word
 from asr.settings import Batching, Model, Segmentation
 from tests import tiny
 from tests.apps import quiet_settings
@@ -45,23 +48,26 @@ def model():
 @pytest.fixture(scope="module")
 def chunks() -> list[Chunk]:
     return [
-        Chunk(tiny.speech(seconds, seed=index), language)
+        Chunk(tiny.speech(seconds, seed=index), language, words=True)
         for index, (seconds, language) in enumerate(PIECES)
     ]
 
 
 @pytest.fixture(scope="module")
-def gigaams(model, chunks, tmp_path_factory) -> list[str]:
-    """The texts of gigaam's transcribe(), file by file."""
-    texts = []
+def gigaams(model, chunks, tmp_path_factory) -> list[Said]:
+    """What gigaam's transcribe() says, file by file: the text and the timed words."""
+    said = []
     path: Path = tmp_path_factory.mktemp("pieces") / "piece.wav"
     for chunk in chunks:
         soundfile.write(path, chunk.samples, 16_000, subtype="FLOAT")
-        result = model.transcribe(str(path), language=chunk.language)
-        texts.append(result["e2e"].text)
-    assert all(texts)
-    assert len(set(texts)) > 1
-    return texts
+        result = model.transcribe(
+            str(path), word_timestamps=True, language=chunk.language
+        )["e2e"]
+        words = tuple(Word(word.text, word.start, word.end) for word in result.words)
+        said.append(Said(result.text, words))
+    assert all(item.words for item in said)
+    assert len({item.text for item in said}) > 1
+    return said
 
 
 @contextmanager
@@ -75,24 +81,45 @@ def threads(recognizer: Recognizer) -> Iterator[TorchEngine]:
         yield TorchEngine(recognizer, encoder, search, singles)
 
 
-def test_pieces_alone_get_the_texts_of_gigaams_transcribe(model, chunks, gigaams):
+def test_pieces_alone_get_the_texts_and_words_of_gigaams_transcribe(
+    model, chunks, gigaams
+):
     assert Recognizer(model, NOISE).alone(chunks) == gigaams
 
 
-def test_a_batch_of_gigaams_own_gets_its_texts(model, chunks, gigaams):
+def test_a_batch_of_gigaams_own_gets_its_texts_and_words(model, chunks, gigaams):
     recognizer = Recognizer(model, NOISE)
 
-    assert recognizer.texts(recognizer.hear(chunks)) == gigaams
+    assert recognizer.exact(recognizer.hear(chunks)) == gigaams
     assert recognizer.gigaam(chunks) == gigaams
 
 
-def test_a_shared_batch_gives_the_same_texts(model, chunks, gigaams):
+def test_a_shared_batch_gives_the_same_texts_and_words(model, chunks, gigaams):
     recognizer = Recognizer(model, NOISE)
 
     drafts = recognizer.drafts(recognizer.hear(chunks, whole_seconds=True))
 
-    assert [draft.text for draft in drafts] == gigaams
+    assert [draft.said for draft in drafts] == gigaams
     assert all(draft.sure for draft in drafts)
+
+
+def test_words_are_timed_only_where_they_are_asked_for(model, chunks, gigaams):
+    """The texts stay gigaam's; a piece without the request has no words."""
+    recognizer = Recognizer(model, NOISE)
+    asked = [replace(chunk, words=index % 2 == 0) for index, chunk in enumerate(chunks)]
+    expected = [
+        item if index % 2 == 0 else Said(item.text, ())
+        for index, item in enumerate(gigaams)
+    ]
+    plain = [replace(chunk, words=False) for chunk in chunks]
+    texts = [Said(item.text, ()) for item in gigaams]
+
+    for pieces, said in ((asked, expected), (plain, texts)):
+        assert recognizer.alone(pieces) == said
+        assert recognizer.exact(recognizer.hear(pieces)) == said
+        assert recognizer.gigaam(pieces) == said
+        drafts = recognizer.drafts(recognizer.hear(pieces, whole_seconds=True))
+        assert [draft.said for draft in drafts] == said
 
 
 def test_under_noise_the_texts_are_the_same_but_not_sure(model, chunks, gigaams):
@@ -100,7 +127,7 @@ def test_under_noise_the_texts_are_the_same_but_not_sure(model, chunks, gigaams)
 
     drafts = recognizer.drafts(recognizer.hear(chunks, whole_seconds=True))
 
-    assert [draft.text for draft in drafts] == gigaams
+    assert [draft.said for draft in drafts] == gigaams
     assert not any(draft.sure for draft in drafts)
 
 
@@ -131,9 +158,9 @@ async def test_a_close_choice_is_left_to_gigaams_own_search(
     sizes: list[int] = []
     decode = model._decode
 
-    def seen(encoded: torch.Tensor, *lengths: torch.Tensor) -> Any:
+    def seen(encoded: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         sizes.append(len(encoded))
-        return decode(encoded, *lengths)
+        return decode(encoded, *args, **kwargs)
 
     heard = tiny.listen(model, monkeypatch)
     monkeypatch.setattr(model, "_decode", seen)
@@ -197,7 +224,7 @@ async def test_the_opened_model_is_warm_and_answers(
         batch = await opened.engine.exact(chunks[:3])
         alone = await opened.engine.alone(chunks[:3])
 
-    assert [draft.text for draft in drafts] == batch == alone == gigaams[:3]
+    assert [draft.said for draft in drafts] == batch == alone == gigaams[:3]
     assert sizes == [3, 1, 3, 3, 1, 1, 1]
     assert opened.name == "torch-fp16"
     assert opened.info.heads == ("e2e",)

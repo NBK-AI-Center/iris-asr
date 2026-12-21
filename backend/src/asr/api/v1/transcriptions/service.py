@@ -3,7 +3,7 @@
 Long steps never hold the event loop: they run in the threads of intake.py and
 engine.py, which share their batches between requests. While a step runs, a Waiting
 comes at least every ping_seconds; the texts of pieces come in their order as soon as
-they are ready.
+they are ready, a long record's while the rest of it is still decoded and cut.
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from asr.api.v1.transcriptions.codes import (
 )
 from asr.inference import audio
 from asr.inference.batching import ModelLost
-from asr.inference.intake import Intake, Queued
+from asr.inference.intake import Intake
 from asr.inference.loader import ModelInfo
 from asr.inference.transcript import Transcript
 
@@ -78,21 +78,41 @@ class Transcriber:
         if audio.sniff(data[: audio.HEAD_BYTES]) is None:
             raise AudioUnsupported
 
-    async def transcribe(self, data: bytes, language: str) -> AsyncGenerator[Event]:
-        """Waiting while a step runs, pieces' texts in order, then Finished.
+    async def transcribe(
+        self, data: bytes, language: str, *, words: bool = False
+    ) -> AsyncGenerator[Event]:
+        """Waiting while a step runs, pieces' texts in order, then Finished. words:
+        the transcript has the words' times.
 
-        A failure raises a DomainError.
+        A failure raises a DomainError, after the texts of the pieces before it.
         """
-        taking = asyncio.create_task(self._take(data, language))
+        taking = asyncio.create_task(self.intake.take(data, language, words=words))
         try:
             while not await self._done(taking):
                 yield Waiting()
             queued = taking.result()
-            for index, text in enumerate(queued.texts):
-                while not await self._done(text):
+            index = 0
+            while index < len(queued.said) or not queued.record.done():
+                if index == len(queued.said):
+                    # A long record: its next pieces are still decoded and cut. One
+                    # wait: pieces that come while a Waiting is sent end it at once.
+                    more = queued.more()
+                    while not await self._done(more):
+                        yield Waiting()
+                    continue
+                said = queued.said[index]
+                while not await self._done(said):
                     yield Waiting()
-                yield Piece(index, text.result())
+                yield Piece(index, said.result().text)
+                index += 1
             yield Finished(language, queued.transcript())
+        except audio.AudioUnsupported as error:
+            raise AudioUnsupported from error
+        except audio.AudioUnreadable as error:
+            raise AudioUnreadable from error
+        except audio.AudioTooLong as error:
+            limit = self.intake.long.max_seconds
+            raise AudioTooLong(maxSeconds=f"{limit:g}") from error
         except ModelLost as error:
             raise Unavailable from error
         finally:
@@ -105,14 +125,3 @@ class Transcriber:
         """Waits for a step, but no longer than a client should hear nothing."""
         done, _ = await asyncio.wait({step}, timeout=self.ping_seconds)
         return bool(done)
-
-    async def _take(self, data: bytes, language: str) -> Queued:
-        try:
-            return await self.intake.take(data, language)
-        except audio.AudioUnsupported as error:
-            raise AudioUnsupported from error
-        except audio.AudioUnreadable as error:
-            raise AudioUnreadable from error
-        except audio.AudioTooLong as error:
-            limit = self.intake.long.max_seconds
-            raise AudioTooLong(maxSeconds=f"{limit:g}") from error

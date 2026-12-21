@@ -16,6 +16,7 @@ from asr.api.schemas import LANGUAGE
 STREAMED = frozenset({"json", "text"})
 
 type Format = Literal["json", "text", "verbose_json", "srt", "vtt"]
+type Granularity = Literal["segment", "word"]
 
 
 class TranscriptionForm(BaseModel):
@@ -61,10 +62,13 @@ class TranscriptionForm(BaseModel):
         default=None,
         description="Only auto: a record over 30 s is cut by the voice detector.",
     )
-    timestamp_granularities: list[Literal["segment"]] = Field(
+    timestamp_granularities: list[Granularity] = Field(
         default_factory=list,
         alias="timestamp_granularities[]",
-        description="Only segment: verbose_json has segments; words are not timed.",
+        description=(
+            "verbose_json always has segments. word adds `words`, each word with its "
+            "start and end; only with verbose_json."
+        ),
     )
 
     @field_validator("stream")
@@ -73,3 +77,13 @@ class TranscriptionForm(BaseModel):
         if stream and info.data.get("response_format", "json") not in STREAMED:
             raise ValueError("stream needs response_format json or text")
         return stream
+
+    @field_validator("timestamp_granularities")
+    @classmethod
+    def words_in_verbose_json(
+        cls, granularities: list[Granularity], info: ValidationInfo
+    ) -> list[Granularity]:
+        verbose = info.data.get("response_format", "json") == "verbose_json"
+        if "word" in granularities and not verbose:
+            raise ValueError("word timestamps need response_format verbose_json")
+        return granularities

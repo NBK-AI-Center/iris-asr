@@ -20,6 +20,7 @@ from asr.inference.loader import (
     load_vad,
     sha256_of,
 )
+from asr.inference.transcript import Said
 from tests import tiny
 
 PINNED = "323ca6982c2238f9a7dd728e769dce09e1bcb908"
@@ -29,8 +30,8 @@ def copy(model_dir: Path, tmp_path: Path) -> Path:
     return Path(shutil.copytree(model_dir, tmp_path / "model"))
 
 
-def texts(model: Any) -> list[list[str]]:
-    """What the model hears in a few pieces of sound."""
+def said(model: Any) -> list[list[Said]]:
+    """What the model says in a few pieces of sound: the texts and the words' times."""
     recognizer = Recognizer(model, noise=0)
     found = [
         recognizer.gigaam(batch)
@@ -39,14 +40,14 @@ def texts(model: Any) -> list[list[str]]:
             [Chunk(tiny.speech(29.0, seed=3), "ru-kk")],
         )
     ]
-    assert all(text for batch in found for text in batch)
+    assert all(item.text for batch in found for item in batch)
     return found
 
 
 def test_the_folder_gives_the_same_model(model_dir):
     model, info = load_asr(model_dir, device="cpu", fp16_encoder=True)
 
-    assert texts(model) == texts(tiny.asr())
+    assert said(model) == said(tiny.asr())
     assert info.languages == ("ru", "en", "kk")
     assert info.gigaam_commit == PINNED
     assert info.weights_sha256 == sha256_of([model_dir / "model.safetensors"])
@@ -67,7 +68,7 @@ def test_shards_load_as_one_file(model_dir, tmp_path):
 
     model, info = load_asr(folder, device="cpu", fp16_encoder=False)
 
-    assert texts(model) == texts(tiny.asr())
+    assert said(model) == said(tiny.asr())
     assert info.weights_sha256 == sha256_of([folder / file for file in sorted(parts)])
 
 
@@ -164,7 +165,7 @@ def test_only_the_head_the_service_runs_is_kept(model_dir):
 
     assert named.heads == ("e2e", "raw")
     assert info.heads == tuple(alone.heads) == tuple(alone.decodings) == ("e2e",)
-    assert texts(alone) == texts(both)
+    assert said(alone) == said(both)
 
 
 @pytest.mark.parametrize(

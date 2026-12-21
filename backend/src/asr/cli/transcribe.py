@@ -166,7 +166,7 @@ async def fast(
 async def _outcome(entry: Entry, intake: Intake) -> Outcome:
     try:
         queued = await intake.take(entry.path, entry.language)
-        await asyncio.gather(*queued.texts)
+        transcript = await queued.finished()
     except (
         AudioUnsupported,
         AudioUnreadable,
@@ -175,7 +175,7 @@ async def _outcome(entry: Entry, intake: Intake) -> Outcome:
         PieceFailed,
     ) as error:
         return type(error).__name__
-    return {SERVICE_HEAD: queued.transcript()}
+    return {SERVICE_HEAD: transcript}
 
 
 def run_reference(
