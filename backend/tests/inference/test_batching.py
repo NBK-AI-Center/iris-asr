@@ -210,6 +210,32 @@ async def test_a_batch_cut_later_waits_its_turn_behind_the_others():
     ]
 
 
+async def test_the_first_batch_of_a_new_long_record_goes_before_the_others_next():
+    """Its reader has no text yet. After that it takes turns like everybody."""
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        futures = submit_long(batcher, [[chunk(20)], [chunk(21)], [chunk(22)]])
+        futures += submit_long(batcher, [[chunk(23)], [chunk(24)]])
+        await card.started.wait()
+        await asyncio.sleep(0.01)
+        futures += submit_long(batcher, [[chunk(25)], [chunk(26)]])
+        futures += submit_long(batcher, [[chunk(27)]])
+        card.go.set()
+        await outcomes(futures)
+
+    assert [pieces for _, pieces in card.calls] == [
+        [20],
+        [23],
+        # New ones, in the order they came.
+        [25],
+        [27],
+        [21],
+        [24],
+        [26],
+        [22],
+    ]
+
+
 async def test_two_batches_are_on_their_way_at_once():
     """One heard, one searched (engine.py); the next one waits for a turn."""
     card = Card(holds=["exact"])

@@ -11,8 +11,9 @@ give the same boundaries.
 """
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import count, pairwise
 from typing import Any
 
 import numpy as np
@@ -41,9 +42,9 @@ class Piece:
 class Cut:
     """A long record cut as it is decoded. Silence gives no pieces.
 
-    heard() takes the samples decoded so far: the VAD hears the next block they
-    complete, and the pieces it settles come back. end() takes the whole record and
-    gives the rest of its pieces.
+    marks() are the samples at which each call of the VAD can run. heard() takes the
+    samples up to the next one: the VAD hears its block, and the pieces it settles come
+    back. end() takes the whole record and gives the rest of its pieces.
     """
 
     def __init__(self, vad: Any, rules: Segmentation) -> None:
@@ -53,19 +54,21 @@ class Cut:
         self._block, self._overlap = _blocks(vad, rules.vad_batch_size)
         self._heard = 0
 
-    def wants(self, decoded: int) -> bool:
-        """Whether so many decoded samples complete the next call of the VAD."""
-        return self._block > 0 and decoded >= self._next_end()
+    def marks(self) -> Iterable[int]:
+        """Where the blocks of the VAD end, one after another; none if it hears the
+        record whole."""
+        if not self._block:
+            return ()
+        return count(self._block + self._overlap, self._block)
 
     def heard(self, samples: np.ndarray) -> list[Piece]:
-        """The pieces settled by the samples decoded so far, after those given."""
-        if self.wants(samples.size):
-            self._listen(samples)
+        """The pieces settled by the samples up to the next mark, after those given."""
+        self._listen(samples)
         return self._pieces(samples, self._cutter.settled(samples.size / SAMPLE_RATE))
 
     def end(self, samples: np.ndarray) -> list[Piece]:
         """The rest of the pieces of the whole record."""
-        while self.wants(samples.size):
+        while self._block and samples.size >= self._next_end():
             self._listen(samples)
         # The last call of speech_probs on the whole record: a batch of fewer
         # windows, then the tail.

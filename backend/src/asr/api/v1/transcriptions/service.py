@@ -111,7 +111,7 @@ class Transcriber:
         except audio.AudioUnreadable as error:
             raise AudioUnreadable from error
         except audio.AudioTooLong as error:
-            limit = self.intake.long.max_seconds
+            limit = self.intake.decoder.max_seconds
             raise AudioTooLong(maxSeconds=f"{limit:g}") from error
         except ModelLost as error:
             raise Unavailable from error

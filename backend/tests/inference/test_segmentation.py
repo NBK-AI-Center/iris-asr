@@ -1,6 +1,7 @@
 """Long records are cut exactly as gigaam's transcribe_longform cuts them, while they
 are decoded."""
 
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
@@ -62,17 +63,12 @@ def by_gigaam(
     return segments, bounds
 
 
-def decoded(
-    samples: np.ndarray, cut: Cut, steps: np.random.Generator
-) -> tuple[list[Piece], list[Piece]]:
-    """The pieces as the service gets them: before the end, as the cut hears the record
-    decoded in steps of any size, and at the end."""
+def decoded(samples: np.ndarray, cut: Cut) -> tuple[list[Piece], list[Piece]]:
+    """The pieces as the service gets them: before the end, as the record is decoded up
+    to each mark, and at the end."""
     early: list[Piece] = []
-    so_far = 0
-    while so_far < samples.size:
-        so_far = min(samples.size, so_far + int(steps.integers(1, 20 * RATE)))
-        while cut.wants(so_far):
-            early += cut.heard(samples[:so_far])
+    for mark in takewhile(lambda mark: mark <= samples.size, cut.marks()):
+        early += cut.heard(samples[:mark])
     return early, cut.end(samples)
 
 
@@ -102,7 +98,7 @@ def test_the_cut_of_a_record_in_decoding_equals_gigaams(
         return found
 
     segments, expected = by_gigaam(path, rules, probs)
-    early, rest = decoded(samples, Cut(vad, rules), np.random.default_rng(seed))
+    early, rest = decoded(samples, Cut(vad, rules))
     pieces = early + rest
 
     assert [(p.start, p.end) for p in pieces] == expected
@@ -112,15 +108,13 @@ def test_the_cut_of_a_record_in_decoding_equals_gigaams(
 
 
 def test_a_whole_record_is_cut_at_its_end_alone(vad):
-    """end() hears every block of a whole record itself, as the cut of a WAV can."""
+    """end() hears the blocks nobody named to it before."""
     samples = tiny.speech(75.0, seed=1)
     rules = Segmentation(vad_batch_size=1)
-    cut = Cut(vad, rules)
 
-    assert cut.heard(samples[: 5 * RATE]) == []
-    pieces = cut.end(samples)
+    pieces = Cut(vad, rules).end(samples)
 
-    early, rest = decoded(samples, Cut(vad, rules), np.random.default_rng(1))
+    early, rest = decoded(samples, Cut(vad, rules))
     assert [(p.start, p.end) for p in pieces] == [
         (p.start, p.end) for p in early + rest
     ]
@@ -129,9 +123,7 @@ def test_a_whole_record_is_cut_at_its_end_alone(vad):
 def test_pieces_come_before_the_record_is_decoded(vad):
     samples = tiny.speech(200.0, seed=3)
 
-    early, rest = decoded(
-        samples, Cut(vad, Segmentation(vad_batch_size=1)), np.random.default_rng(0)
-    )
+    early, rest = decoded(samples, Cut(vad, Segmentation(vad_batch_size=1)))
 
     # A group of speech whose pauses are all short is cut once it ends: here the last.
     assert early
@@ -149,9 +141,8 @@ def test_the_vad_hears_in_blocks_what_it_hears_in_the_whole_record(vad, blocks, 
     size = blocks * block + past
     samples = tiny.speech(size / RATE + 1, seed=blocks)[:size]
     listened = Listened(vad)
-    cut = Cut(listened, Segmentation(vad_batch_size=batch))
 
-    decoded(samples, cut, np.random.default_rng(blocks))
+    decoded(samples, Cut(listened, Segmentation(vad_batch_size=batch)))
 
     whole = vad.speech_probs(torch.from_numpy(samples), batch_size=batch).numpy()
     np.testing.assert_array_equal(np.concatenate(listened.calls), whole)
@@ -171,7 +162,7 @@ def test_a_vad_that_reads_the_whole_record_hears_it_once_it_is_whole(tmp_path):
     soundfile.write(path, tiny.speech(45.0, seed=2), RATE, subtype="PCM_16")
     samples = soundfile.read(path, dtype="float32")[0]
 
-    early, rest = decoded(samples, Cut(listened, rules), np.random.default_rng(2))
+    early, rest = decoded(samples, Cut(listened, rules))
 
     assert early == []
     assert len(listened.calls) == 1

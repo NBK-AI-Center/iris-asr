@@ -134,7 +134,8 @@ done
 - **Shared batches.** Short recordings that arrive while the GPU is busy wait for its next pass. The next batch
   takes the one that waited longest and as many others of about its length as fit: up to 450 seconds of audio in
   one pass. Long recordings go in the base model's own batches of 16 pieces and take turns with the shared ones,
-  so a voice message never waits behind a meeting.
+  so a voice message never waits behind a meeting. The first batch of a new long recording goes before the next
+  ones of the others: its reader has no text yet.
 - **The same transcripts in any batch.** On a GPU, fp16 rounds the last bit differently in batches of different
   shapes, and a close choice between two labels can turn over. The batched search measures how far each choice
   led. A piece with a choice inside the rounding noise is computed again alone, exactly as the base model
@@ -144,7 +145,7 @@ done
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
 - **Encoder and search as a conveyor.** The encoder is a few large GPU commands, the search thousands of small
   ones. Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
-  the next.
+  the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
 - **Only what is served is computed.** The model has two output heads; the service runs only `e2e`, the one it
   answers with.
 - **Nothing else stands in the GPU's way.** ffmpeg decodes into memory at a lower CPU priority, the voice
@@ -443,6 +444,7 @@ records, in short:
 | ADR 0017 | Attention without cuDNN, for the service and the base model alike |
 | ADR 0018 | Word timestamps: the search keeps the frame of every label, and words are timed from those frames as the base model times them |
 | ADR 0019 | A long recording is cut and queued while it is decoded, with the base model's own voice detector calls and batches |
+| ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
 
 ## Model and data
 

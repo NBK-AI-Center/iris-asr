@@ -12,27 +12,27 @@ service's environment, so none of its secrets.
 
 Sound never touches a disk: it stays in memory. On Linux ffmpeg reads an upload from a
 memfd, memory that looks like a file; elsewhere, on a developer's machine, a temporary
-file. It writes the samples to a pipe, and they go straight into the array of the
-record: the samples decoded so far are there while the rest is decoded. While a long
-record is decoded on Linux, ffmpeg's writes of 32 KB gather in a pipe of a megabyte
-between two reads: a tenth of the reads, so the GIL seldom leaves the threads that feed
-the card. ffmpeg also runs at a lower priority: it gets the processor they leave.
+file. It writes the samples to a socket, and they go straight into the array of the
+record. Who follows a long record names the marks to hear of, and the kernel gathers
+ffmpeg's writes of 32 KB up to the next one: Python wakes once a mark, so the GIL stays
+with the threads that feed the card. ffmpeg also runs at a lower priority: it gets the
+processor they leave.
 """
 
-import fcntl
 import io
 import os
-import selectors
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
-from typing import IO, cast
 
 import numpy as np
 import soundfile
@@ -56,14 +56,8 @@ SIGNATURES = (
     (0, b"\x1aE\xdf\xa3", "webm"),
 )
 HEAD_BYTES = 12
-# The pipe ffmpeg writes to on Linux: the most one read takes.
-PIPE_BYTES = 1 << 20
-# Seconds between two looks at a quiet ffmpeg: how soon a stop is heard.
-TICK = 0.1
-# Seconds a reader of a long record lets ffmpeg's writes gather in the pipe, after a
-# read of less than a quarter of it. A megabyte is 10 ms of 100 MB/s: more than ffmpeg
-# writes, so it seldom waits for the reader.
-GATHER = 0.01
+# Milliseconds a read of ffmpeg's samples may last: how soon a stop is heard.
+TICK = 20
 
 
 class AudioUnsupported(Exception):
@@ -87,10 +81,12 @@ class Stopped(Exception):
 class Progress:
     """A decode followed from another thread, as a long record is."""
 
-    # Called in the decoding thread with the samples decoded so far, whenever there
-    # are more. They never change after.
+    # Called in the decoding thread with the samples up to each mark, once they are
+    # decoded. They never change after.
     heard: Callable[[np.ndarray], None]
-    # Once set, the decoder stops within a TICK and raises Stopped.
+    # In samples. One that is passed already is told at once, one past the end never.
+    marks: Iterable[int]
+    # Once set, the decoder raises Stopped: ffmpeg within a TICK, a WAV at a mark.
     stop: threading.Event = field(default_factory=threading.Event)
 
 
@@ -105,13 +101,14 @@ class Decoder:
         """Samples of an uploaded file, read by ffmpeg from memory.
 
         ffmpeg needs a file it can seek, not a pipe: an m4a keeps its index at the end.
-        A WAV soundfile reads is there at once, so progress hears nothing of it.
         """
         kind = sniff(data[:HEAD_BYTES])
         if kind is None:
             raise AudioUnsupported
-        if kind == "wav" and (samples := self._wav(io.BytesIO(data))) is not None:
-            return self._checked(samples)
+        if kind == "wav":
+            samples = self._wav(io.BytesIO(data), progress)
+            if samples is not None:
+                return self._checked(samples)
         with file_of(data) as (path, descriptors):
             return self._checked(self._ffmpeg(path, descriptors, progress))
 
@@ -121,11 +118,13 @@ class Decoder:
             kind = sniff(file.read(HEAD_BYTES))
         if kind is None:
             raise AudioUnsupported
-        if kind == "wav" and (samples := self._wav(path)) is not None:
+        if kind == "wav" and (samples := self._wav(path, progress)) is not None:
             return self._checked(samples)
         return self._checked(self._ffmpeg(str(path), progress=progress))
 
-    def _wav(self, source: io.BytesIO | Path) -> np.ndarray | None:
+    def _wav(
+        self, source: io.BytesIO | Path, progress: Progress | None
+    ) -> np.ndarray | None:
         """Samples of a 16 kHz mono 16-bit WAV, as gigaam reads it, up to one past the
         limit; None for other WAV."""
         try:
@@ -137,8 +136,11 @@ class Decoder:
                     and audio.samplerate == SAMPLE_RATE
                 ):
                     limit = int(self.max_seconds * SAMPLE_RATE) + 1
-                    samples: np.ndarray = audio.read(limit, dtype="float32")
-                    return samples
+                    samples = np.empty(min(limit, audio.frames), np.float32)
+                    count = _fill(
+                        samples, lambda part: len(audio.read(out=part)), progress
+                    )
+                    return samples[:count]
         except RuntimeError:
             # Not a WAV soundfile can read: ffmpeg gets it, as in gigaam.
             return None
@@ -246,81 +248,95 @@ def _run(
     # Counted from this thread's: without privileges a nice value only goes up.
     lower = os.getpriority(os.PRIO_PROCESS, 0) + NICE
     deadline = time.monotonic() + timeout
-    # The command is a fixed list without a shell; the paths are ours.
-    with subprocess.Popen(  # noqa: S603
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        pass_fds=descriptors,
-        # A group of its own: one call reaches every thread of ffmpeg.
-        process_group=0,
-        # Only PATH: the keys in the service's environment stay with the service.
-        env={"PATH": os.environ.get("PATH", os.defpath)},
-    ) as process:
-        try:
-            # ffmpeg may be done already.
-            with suppress(ProcessLookupError):
-                os.setpriority(os.PRIO_PGRP, process.pid, lower)
-            pipe = cast("IO[bytes]", process.stdout)
-            count = _read(pipe.fileno(), samples, deadline, progress)
-            if count == samples.size:
+    # A socket, not a pipe: its reader may ask for much at once (_received).
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            # The command is a fixed list without a shell; the paths are ours.
+            process = subprocess.Popen(  # noqa: S603
+                command,
+                stdout=theirs.fileno(),
+                stderr=subprocess.DEVNULL,
+                pass_fds=descriptors,
+                # A group of its own: one call reaches every thread of ffmpeg.
+                process_group=0,
+                # Only PATH: the keys in the service's environment stay with the
+                # service.
+                env={"PATH": os.environ.get("PATH", os.defpath)},
+            )
+        with process:
+            try:
+                # ffmpeg may be done already.
+                with suppress(ProcessLookupError):
+                    os.setpriority(os.PRIO_PGRP, process.pid, lower)
+                stop = None if progress is None else progress.stop
+                count = _fill(samples, _received(ours, deadline, stop), progress)
+                if count == samples.size:
+                    process.kill()
+                    return count
+                process.wait(max(0.0, deadline - time.monotonic()))
+            except BaseException:
                 process.kill()
-                return count
-            process.wait(max(0.0, deadline - time.monotonic()))
-        except BaseException:
-            process.kill()
-            raise
+                raise
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command)
     return count
 
 
-def _read(
-    descriptor: int, samples: np.ndarray, deadline: float, progress: Progress | None
-) -> int:
-    """What ffmpeg writes to the pipe, read straight into samples until it closes the
-    pipe or samples are full. Returns the samples read."""
-    gather = _widened(descriptor) and progress is not None
-    memory = memoryview(samples).cast("B")
-    filled = 0
-    with selectors.DefaultSelector() as selector:
-        selector.register(descriptor, selectors.EVENT_READ)
+def _received(
+    source: socket.socket, deadline: float, stop: threading.Event | None
+) -> Callable[[np.ndarray], int]:
+    """Reads ffmpeg's samples from the socket, for _fill.
+
+    MSG_WAITALL: the kernel returns once all that was asked for is there, so this
+    thread takes the GIL once for megabytes of ffmpeg's writes. SO_RCVTIMEO: it returns
+    after a TICK with what there is, to see whether anybody still needs the record.
+    """
+    tick = struct.pack("ll", 0, TICK * 1000)
+    source.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tick)
+
+    def read(part: np.ndarray) -> int:
+        memory = memoryview(part).cast("B")
+        filled = 0
         while filled < len(memory):
-            if progress is not None and progress.stop.is_set():
+            if stop is not None and stop.is_set():
                 raise Stopped
-            left = deadline - time.monotonic()
-            if left <= 0:
+            if time.monotonic() >= deadline:
                 raise TimeoutError
-            if not selector.select(min(left, TICK)):
+            try:
+                came = source.recv_into(memory[filled:], flags=socket.MSG_WAITALL)
+            except BlockingIOError:
+                # Not a byte for a TICK.
                 continue
-            read = os.readv(descriptor, [memory[filled:]])
-            if not read:
+            if not came:
                 break
-            whole, filled = filled // SAMPLE_BYTES, filled + read
-            if progress is None:
-                continue
-            if filled // SAMPLE_BYTES > whole:
-                # These samples leave before the end, so before _checked sees them.
-                if not np.isfinite(samples[whole : filled // SAMPLE_BYTES]).all():
-                    raise AudioUnreadable
-                progress.heard(samples[: filled // SAMPLE_BYTES])
-            if gather and read < PIPE_BYTES // 4:
-                # ffmpeg writes 32 KB at a time: the next read takes more at once.
-                progress.stop.wait(GATHER)
-    return filled // SAMPLE_BYTES
+            filled += came
+        return filled // SAMPLE_BYTES
+
+    return read
 
 
-def _widened(descriptor: int) -> bool:
-    """A pipe of PIPE_BYTES, on Linux; False where a pipe keeps its size."""
-    resize = getattr(fcntl, "F_SETPIPE_SZ", None)
-    if resize is None:
-        return False
-    try:
-        fcntl.fcntl(descriptor, resize, PIPE_BYTES)
-    except OSError:
-        # Above /proc/sys/fs/pipe-max-size.
-        return False
-    return True
+def _fill(
+    samples: np.ndarray,
+    read: Callable[[np.ndarray], int],
+    progress: Progress | None,
+) -> int:
+    """Reads a record into samples until it ends or they are full; returns how many
+    came. Who follows the record hears of each mark. read: fills the part it is given
+    and returns how many samples came, fewer only at the end of the record."""
+    filled = 0
+    if progress is not None:
+        for mark in takewhile(lambda mark: mark <= samples.size, progress.marks):
+            if progress.stop.is_set():
+                raise Stopped
+            start, filled = filled, filled + read(samples[filled:mark])
+            if filled < mark:
+                return filled
+            # These samples leave before the end, so before _checked sees them.
+            if not np.isfinite(samples[start:mark]).all():
+                raise AudioUnreadable
+            progress.heard(samples[:mark])
+    return filled + read(samples[filled:])
 
 
 def sniff(head: bytes) -> str | None:
