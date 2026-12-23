@@ -107,14 +107,14 @@ class Transcriber:
                 index += 1
             yield Finished(language, queued.transcript())
         except audio.AudioUnsupported as error:
-            raise AudioUnsupported from error
+            raise AudioUnsupported from _bare(error)
         except audio.AudioUnreadable as error:
-            raise AudioUnreadable from error
+            raise AudioUnreadable from _bare(error)
         except audio.AudioTooLong as error:
             limit = self.intake.decoder.max_seconds
-            raise AudioTooLong(maxSeconds=f"{limit:g}") from error
+            raise AudioTooLong(maxSeconds=f"{limit:g}") from _bare(error)
         except ModelLost as error:
-            raise Unavailable from error
+            raise Unavailable from _bare(error)
         finally:
             # The client went away or a piece failed: the rest is not needed.
             if taking.done() and not taking.cancelled() and not taking.exception():
@@ -125,3 +125,10 @@ class Transcriber:
         """Waits for a step, but no longer than a client should hear nothing."""
         done, _ = await asyncio.wait({step}, timeout=self.ping_seconds)
         return bool(done)
+
+
+def _bare(error: Exception) -> Exception:
+    """The error without the frames it came through. They hold the file and the sound,
+    and the task that holds the error: such a ring keeps them in memory until the
+    garbage collector comes. A refusal is no bug: nobody looks where it came from."""
+    return error.with_traceback(None)

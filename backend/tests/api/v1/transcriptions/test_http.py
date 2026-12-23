@@ -1,8 +1,10 @@
 """POST /api/asr/v1/audio/transcriptions: OpenAI's transcription, whole or streamed."""
 
 import asyncio
+import gc
 import json
 import tempfile
+import tracemalloc
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid7
@@ -492,6 +494,38 @@ async def test_a_piece_the_model_fails_on_ends_the_stream_without_details(
     out = capsys.readouterr().out
     assert "RuntimeError" in out
     assert SECRET not in out
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("record", "limit"),
+    [
+        pytest.param(wav(tiny.speech(20.0, seed=6)), 60, id="short"),
+        pytest.param(wav(tiny.speech(45.0, seed=6)), 60, id="long"),
+        pytest.param(wav(tiny.speech(45.0, seed=6)), 40, id="too-long"),
+        pytest.param(b"fLaC" + bytes(1_000_000), 60, id="unreadable"),
+    ],
+)
+async def test_a_request_leaves_no_sound_in_memory(identity, record, limit, stream):
+    """An hour is 230 MB of sound. Held by a ring of references, it would stay after
+    the answer until the garbage collector comes, and here it never does."""
+    app = app_for(quiet_settings(audio=Audio(max_seconds=limit)))
+    try:
+        async with serving(app, identity) as client:
+            # The first request also makes what the app keeps for good.
+            await post(client, identity, record, form={"stream": stream})
+            gc.collect()
+            gc.disable()
+            tracemalloc.start()
+            await post(client, identity, record, form={"stream": stream})
+        # The app is closed: its threads hold nothing any more.
+        kept, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+
+    assert kept < len(record) / 4
+    assert peak > len(record)
 
 
 def form_of(audio: bytes, **fields: str) -> httpx.Request:

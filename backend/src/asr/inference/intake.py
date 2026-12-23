@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from pathlib import Path
+from traceback import clear_frames
 from typing import Any
 
 import numpy as np
@@ -96,6 +97,9 @@ class Queued:
         if work.cancelled():
             self.record.cancel()
         elif (error := work.exception()) is not None:
+            # The frames it came through hold the sound, and this object, which holds
+            # the error: that ring too would wait for the garbage collector.
+            clear_frames(error.__traceback__)
             waiting: list[asyncio.Future[Any]] = [*self.said, self.record]
             for item in waiting:
                 if not item.done():
@@ -125,11 +129,14 @@ class _Reading:
     ) -> None:
         loop = asyncio.get_running_loop()
         # The samples up to each mark, then None: ffmpeg is done, well or not.
-        self.news: asyncio.Queue[np.ndarray | None] = asyncio.Queue()
+        news: asyncio.Queue[np.ndarray | None] = asyncio.Queue()
+        self.news = news
 
         def heard(samples: np.ndarray) -> None:
-            # In ffmpeg's thread, which goes on: nobody here holds it back.
-            loop.call_soon_threadsafe(self.news.put_nowait, samples)
+            # In ffmpeg's thread, which goes on: nobody here holds it back. Not
+            # self.news: a reading that holds itself keeps its sound until the garbage
+            # collector comes, 230 MB an hour of it.
+            loop.call_soon_threadsafe(news.put_nowait, samples)
 
         self._progress = Progress(heard, marks)
         # The whole record, or what the file fails with.
