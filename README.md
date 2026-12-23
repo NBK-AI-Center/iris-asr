@@ -251,6 +251,8 @@ data: {"type":"transcript.text.delta","delta":"..."}
 data: {"type":"transcript.text.done","text":"...","usage":{"type":"duration","seconds":3600.0}}
 ```
 
+Through LiteLLM a stream needs LiteLLM 1.110.0 or newer: older versions return all events as one string.
+
 ### Just the image
 
 One computer with an NVIDIA GPU is enough, a home one too: the published image runs without the repository and
@@ -315,8 +317,8 @@ trace. A million requests make 1.6 GB, so for a long run use compose: it keeps a
 | `model` | Required, as in OpenAI's API. Any name of up to 128 characters: the service runs one model |
 | `language` | `kk`, `ru`, `en` or `auto`, the default. A named language is more exact |
 | `response_format` | `json` (default), `text`, `verbose_json` with timed segments, `srt` or `vtt` |
-| `timestamp_granularities[]` | `segment` or `word`. `verbose_json` always has segments; `word` adds `words` and needs `verbose_json` |
-| `stream` | `true`: server-sent events, with `json` or `text`. While the model works, an event or a `: ping` comes at least every 2 s |
+| `timestamp_granularities[]` | `segment` or `word`. `verbose_json` always has segments; `word` adds `words` and needs `verbose_json` without a stream |
+| `stream` | `true`: server-sent events with the text, for `json`, `text` or `verbose_json`. While the model works, an event or a `: ping` comes at least every 2 s |
 
 Word times are seconds from the start of the file, rounded to the millisecond. Each word starts and ends at the
 edge of a model frame, about 40 ms long.
@@ -455,6 +457,7 @@ records, in short:
 | ADR 0018 | Word timestamps: the search keeps the frame of every label, and words are timed from those frames as the base model times them |
 | ADR 0019 | A long recording is cut and queued while it is decoded, with the base model's own voice detector calls and batches |
 | ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
+| ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
 
 ## Model and data
 

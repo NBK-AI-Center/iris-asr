@@ -272,9 +272,14 @@ async def test_a_record_shorter_than_one_window_has_an_empty_text(client, identi
             "timestamp_granularities[]",
             "value_error",
         ),
+        ({"response_format": "srt", "stream": "true"}, "stream", "value_error"),
         (
-            {"response_format": "verbose_json", "stream": "true"},
-            "stream",
+            {
+                "response_format": "verbose_json",
+                "stream": "true",
+                "timestamp_granularities[]": ["word"],
+            },
+            "timestamp_granularities[]",
             "value_error",
         ),
         ({"include[]": ["logprobs"]}, "include[]", "extra_forbidden"),
@@ -407,6 +412,29 @@ async def test_a_stream_starts_at_once_and_its_deltas_make_the_text(identity):
     assert done["type"] == "transcript.text.done"
     assert done["text"] == "".join(event["delta"] for event in deltas)
     assert done["usage"] == {"type": "duration", "seconds": 75.0}
+
+
+@pytest.mark.parametrize("response_format", ["json", "text", "verbose_json"])
+async def test_a_stream_is_the_same_in_every_format_it_takes(
+    client, identity, response_format
+):
+    """LiteLLM asks for verbose_json when its client names no format."""
+    response = await post(
+        client,
+        identity,
+        SILENCE,
+        language="kk",
+        form={"stream": "true", "response_format": response_format},
+    )
+
+    assert events(response) == [
+        {"type": "transcript.text.delta", "delta": "kk:1000"},
+        {
+            "type": "transcript.text.done",
+            "text": "kk:1000",
+            "usage": {"type": "duration", "seconds": 0.0625},
+        },
+    ]
 
 
 async def test_pings_come_while_the_model_works(identity):
