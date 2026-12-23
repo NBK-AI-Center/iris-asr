@@ -1,22 +1,13 @@
 """Audio as the model hears it: mono float32 at 16 kHz, decoded the way gigaam does.
 
-gigaam reads 16 kHz mono 16-bit WAV with soundfile and the rest with ffmpeg
-(utils.AudioDataset); transcribe() sends every file through ffmpeg. Both give the
-same numbers for such WAV files: tests/inference/test_audio.py checks it. Another
-resampler would give the model another signal, so other texts (ADR 0002).
+gigaam reads 16 kHz mono 16-bit WAV with soundfile and the rest with ffmpeg. ffmpeg gets
+the same arguments here: another resampler would give the model another signal, so other
+texts (ADR 0002). It reads files from outside, so it may open only local files of the
+containers listed below, and gets none of the service's secrets.
 
-ffmpeg reads files from outside: it gets the same arguments as gigaam.load_audio, plus
-options that change nothing in the samples. It may open local files only (no http://
-in a playlist), and only the containers of audio listed below. It gets none of the
-service's environment, so none of its secrets.
-
-Sound never touches a disk: it stays in memory. On Linux ffmpeg reads an upload from a
-memfd, memory that looks like a file; elsewhere, on a developer's machine, a temporary
-file. It writes the samples to a socket, and they go straight into the array of the
-record. Who follows a long record names the marks to hear of, and the kernel gathers
-ffmpeg's writes of 32 KB up to the next one: Python wakes once a mark, so the GIL stays
-with the threads that feed the card. ffmpeg also runs at a lower priority: it gets the
-processor they leave.
+An upload stays in memory: on Linux a memfd, on a developer's machine a temporary file.
+The samples come through a socket. The kernel gathers them up to the mark the reader
+waits for, so the GIL stays with the threads that feed the card (ADR 0020).
 """
 
 import io
@@ -152,10 +143,8 @@ class Decoder:
         descriptors: tuple[int, ...] = (),
         progress: Progress | None = None,
     ) -> np.ndarray:
-        # The arguments of gigaam.load_audio, with -t one second past the limit: a
-        # longer file stops there and is refused below. -t goes by the times the file
-        # itself names, and a forged file can name 0 for every frame; -fs counts the
-        # bytes written, so hours of output never fill the memory.
+        # gigaam.load_audio's arguments and two limits: -t trusts the times the file
+        # names, which can be forged; -fs counts the bytes written.
         limit = self.max_seconds + 1
         command = [
             FFMPEG,
@@ -189,9 +178,8 @@ class Decoder:
             "0",
             "pipe:1",
         ]
-        # Address space for the longest record: memory comes only as samples are
-        # written. -fs lets the write that crosses it through, and one sample past the
-        # limit is enough to refuse the record.
+        # Address space only: memory comes as samples are written. One sample past
+        # the limit is enough to refuse the record.
         samples = np.empty(int(limit * SAMPLE_RATE) + 1, np.float32)
         try:
             count = _run(command, self.timeout, descriptors, samples, progress)

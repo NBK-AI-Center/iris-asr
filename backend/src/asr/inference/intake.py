@@ -1,16 +1,12 @@
 """A record's way to the model: ffmpeg, the VAD, the queue.
 
-A file that ends within 30 s is one piece, as transcribe() takes it, and goes to the
-queue at once: a voice message does not wait behind meetings.
+A file that ends within 30 s is one piece, as transcribe() takes it. A longer one goes
+the way of transcribe_longform(), but it is cut while ffmpeg decodes it: the first texts
+come before the rest is decoded (ADR 0019).
 
-A longer one goes the way of transcribe_longform(). It is cut while ffmpeg decodes it,
-and each of gigaam's batches of its pieces goes to the queue once it is full: the first
-texts come while the rest is decoded (ADR 0019). Decoded audio is large, 230 MB an hour,
-so only a few such records are decoded at once, and none while the model has enough to
-do (ADR 0013). If a record may go on, ffmpeg does not stop at 30 s: it decodes the file
-once (ADR 0020). If not, the record waits as the file it came as, and is read anew.
-
-The service and asr-transcribe take the same way.
+Decoded audio is large, 230 MB an hour, so only a few long records are decoded at once,
+and none while the model has enough to do (ADR 0013). A record that has to wait is kept
+as the file it came as and read anew; the others are decoded once (ADR 0020).
 """
 
 import asyncio
@@ -133,9 +129,8 @@ class _Reading:
         self.news = news
 
         def heard(samples: np.ndarray) -> None:
-            # In ffmpeg's thread, which goes on: nobody here holds it back. Not
-            # self.news: a reading that holds itself keeps its sound until the garbage
-            # collector comes, 230 MB an hour of it.
+            # Runs in ffmpeg's thread. Not self.news: a reading that holds itself keeps
+            # its sound, 230 MB an hour, until the garbage collector comes.
             loop.call_soon_threadsafe(news.put_nowait, samples)
 
         self._progress = Progress(heard, marks)

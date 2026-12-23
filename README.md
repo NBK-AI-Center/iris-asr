@@ -323,7 +323,8 @@ trace. A million requests make 1.6 GB, so for a long run use compose: it keeps a
 | `stream` | `true`: server-sent events with the text, for `json`, `text` or `verbose_json`. While the model works, an event or a `: ping` comes at least every 2 s |
 
 Word times are seconds from the start of the file, rounded to the millisecond. Each word starts and ends at the
-edge of a model frame, about 40 ms long.
+edge of a model frame, about 40 ms long. In a shared batch an edge may fall one frame earlier or later than the
+base model's; the words are the same.
 
 ```sh
 curl http://127.0.0.1:8000/api/asr/v1/audio/transcriptions \

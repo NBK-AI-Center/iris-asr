@@ -1,20 +1,13 @@
 """The queue between requests and the card: large batches, and gigaam's own texts.
 
-A batch costs as much as items x longest item. So a shared batch takes the short record
-that waits longest and others of about its length; what comes meanwhile waits for the
-next batch, a fraction of a second later. Long records go as gigaam's own batches, each
-as soon as it is cut (intake.py). These take turns with the shared ones, and long
-records with each other: nobody waits behind hours of somebody's audio. A new record's
-first batch goes before the others' next ones: its reader has no text yet, theirs do.
-Two batches are on their way at once: the search finds the labels of one while the
-encoder hears the other (engine.py).
+A shared batch takes the short record that waits longest and others of about its length:
+a batch costs items x longest item. Long records go as gigaam's own batches, by turns
+with the shared ones and with each other. A new record's first batch goes before the
+others' next ones: its reader has no text yet.
 
-A piece whose text rounding could have changed is computed once more, alone, beside the
-batches (engine.py, ADR 0012). So are the pieces of a batch that failed: one bad piece
-does not fail the others.
-
-Nobody is refused: room() holds the next record back, before it is decoded, while the
-service owes the texts of enough audio (ADR 0013).
+A piece whose text rounding could have changed is computed once more, alone (ADR 0012).
+So are the pieces of a batch that failed: one bad piece does not fail the others. Nobody
+is refused: room() holds the next record back while enough audio waits (ADR 0013).
 """
 
 import asyncio

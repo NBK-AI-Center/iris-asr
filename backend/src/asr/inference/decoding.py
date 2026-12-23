@@ -1,15 +1,8 @@
 """Greedy RNN-T decoding of a whole batch on the card, and which texts are sure.
 
-The search is gigaam's own (decoding.RNNTGreedyDecoding): score a window of frames, take
-the first one that is not blank, move the prediction network on. There each piece goes
-through Python lists; here all pieces move together in tensors, and the CPU looks at the
-card once in STEPS steps. For word times each label keeps the frame that said it, as
-gigaam's token frames do; a batch nobody asked them for skips that copy.
-
-A step is a few dozen small commands, and the CPU takes longer to send each than the
-card to run it. So a card records STEPS steps once, when the process starts, and repeats
-them with one command (ADR 0022). A step does only what the next one needs and keeps
-what it scored; whether a text is sure is judged once at the end, for all of them.
+The search is gigaam's own (decoding.RNNTGreedyDecoding), but the pieces move together
+in tensors, not one by one through Python lists. A card records STEPS steps once, when
+the process starts, and repeats them with one command (ADR 0022).
 
 Batches of other shapes round the last bit differently, so every score carries a little
 noise. A label that leads by more than the noise wins in any batch. A closer lead is a
@@ -250,9 +243,7 @@ def greedy(
 def _three_best(scores: Tensor) -> tuple[Tensor, Tensor]:
     """The three best scores of each row, and the labels of the first two.
 
-    Not topk: on many rows torch 2.15 computes it with other kernels. Once a card has
-    recorded those, they may reach outside their memory, and the process loses its card
-    (ADR 0022).
+    Not topk: once recorded, it may reach outside its memory (ADR 0022).
     """
     first, top = scores.max(-1, keepdim=True)
     others = scores.scatter(-1, top, -torch.inf)

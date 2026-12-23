@@ -1,23 +1,15 @@
 """The model on batches of pieces, with the texts and word times gigaam itself gives.
 
-gigaam computes a short record alone (transcribe) and a long one 16 pieces at a time
-(transcribe_longform). On a card fp16 rounds the last bit differently in batches of
-other shapes, and a close choice between two labels may then turn over. So there are
-two ways to compute here (ADR 0012):
+On a card fp16 rounds the last bit differently in batches of other shapes, and a close
+choice between two labels may turn over. So there are two ways to compute (ADR 0012):
 
-- exact() runs the batches gigaam would run. The same pieces, the same padding and the
-  same kernels give the same bits, so the same texts;
-- shared() puts short records of many requests into one batch, which is many times
-  faster, and says of each text whether rounding could have changed it. Such a piece
-  is computed once more, alone (batching.py).
+- exact() runs the batches gigaam would run: the same bits, so the same texts;
+- shared() puts short records of many requests into one batch and says of each text
+  whether rounding could have changed it. Such a piece is computed once more, alone.
 
-The encoder and the search work on a batch one after the other, as at a conveyor
-(ADR 0015). The encoder is a few large commands: the card computes and the CPU waits.
-The search is thousands of small ones, which the card has recorded and repeats by itself
-(ADR 0022): the CPU only looks whether it is done. So each has a thread of its own, and
-the search of one batch runs while the encoder hears the next. The encoder's thread
-never waits for the card (ADR 0020): it sends a batch while the card computes the one
-before, so the card goes from one to the next without a pause.
+The encoder and the search have a thread each: the search of one batch runs while the
+encoder hears the next (ADR 0015). The encoder's thread never waits for the card: it
+sends a batch while the card computes the one before (ADR 0020).
 """
 
 import asyncio
@@ -381,9 +373,8 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
         largest = [longest] * max(pieces, settings.segmentation.fr_batch_size)
         if recognizer.device.type == "cuda":
             await engine.record(largest, settings.batching.max_batch_items)
-        # Two of the largest batches on their way at once, as in batching.py, then a
-        # piece alone: the card and the server give their memory now, not at the first
-        # request.
+        # Two of the largest batches at once, then a piece alone: the memory is
+        # taken now, not at the first request.
         await asyncio.gather(engine.exact(largest), engine.exact(largest))
         await engine.alone([longest])
         name = "torch-fp16" if fp16 else "torch-fp32"
