@@ -1,19 +1,13 @@
 """The queue between requests and the card: large batches, and gigaam's own texts.
 
-A batch costs as much as items x longest item. So a shared batch takes the short record
-that waits longest and others of about its length; what comes meanwhile waits for the
-next batch, a fraction of a second later. Long records go as gigaam's own batches, each
-as soon as it is cut (intake.py). These take turns with the shared ones, and long
-records with each other: nobody waits behind hours of somebody's audio. Two batches
-are on their way at once: the search finds the labels of one while the encoder hears
-the other (engine.py).
+A shared batch takes the short record that waits longest and others of about its length:
+a batch costs items x longest item. Long records go as gigaam's own batches, by turns
+with the shared ones and with each other. A new record's first batch goes before the
+others' next ones: its reader has no text yet.
 
-A piece whose text rounding could have changed is computed once more, alone, beside the
-batches (engine.py, ADR 0012). So are the pieces of a batch that failed: one bad piece
-does not fail the others.
-
-Nobody is refused: room() holds the next record back, before it is decoded, while the
-service owes the texts of enough audio (ADR 0013).
+A piece whose text rounding could have changed is computed once more, alone (ADR 0012).
+So are the pieces of a batch that failed: one bad piece does not fail the others. Nobody
+is refused: room() holds the next record back while enough audio waits (ADR 0013).
 """
 
 import asyncio
@@ -27,12 +21,10 @@ import structlog
 from prometheus_client import Counter, Gauge, Histogram
 
 from asr.inference.audio import SAMPLE_RATE
-from asr.inference.engine import Chunk, Engine
+from asr.inference.engine import SINGLES, Chunk, Engine
 from asr.inference.transcript import Said
 from asr.settings import Batching
 
-# Pieces computed alone in one call: the encoder runs for each, the search once for all.
-SINGLES = 8
 # Batches on their way at once: one heard, one searched. A third would only wait, and
 # hold the card's memory.
 IN_FLIGHT = 2
@@ -111,6 +103,8 @@ class LongRecord:
     More come while it is cut."""
 
     batches: deque[list[_Piece]] = field(default_factory=deque)
+    # None of them has gone to the model yet.
+    new: bool = True
 
 
 class MicroBatcher:
@@ -134,6 +128,11 @@ class MicroBatcher:
         # Zero from the start: Prometheus sees a rise only in a series it saw before.
         for kind in ("shared", "exact", "alone"):
             BATCH_FAILURES.labels(kind)
+
+    @property
+    def has_room(self) -> bool:
+        """Whether room() would return at once."""
+        return self._room.is_set()
 
     async def room(self) -> None:
         """Returns once the service owes the texts of less audio than it may."""
@@ -241,8 +240,11 @@ class MicroBatcher:
         return [p for i, p in enumerate(waiting) if i in chosen]
 
     def _next_long(self) -> list[_Piece]:
-        """A batch of the long record whose turn it is."""
-        record = self._long.popleft()
+        """The first batch of a new long record, or a batch of the one whose turn it
+        is."""
+        record = next((item for item in self._long if item.new), self._long[0])
+        self._long.remove(record)
+        record.new = False
         batch = record.batches.popleft()
         if record.batches:
             self._long.append(record)

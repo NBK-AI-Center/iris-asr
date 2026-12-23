@@ -125,6 +125,16 @@ for set in fleurs long; do
 done
 ```
 
+`asr-latency` times a running service as its clients see it: the first text of a stream, the whole text, the
+longest wait between two texts, and the answer without a stream. Start the service as in
+[Without Docker](#without-docker), then, from the same shell:
+
+```sh
+.venv/bin/asr-latency ../long --url "http://127.0.0.1:$UVICORN_PORT/api/asr/v1"
+```
+
+It exits with 1 if a request failed or if the stream and the plain answer gave different texts.
+
 ## How it works
 
 <p align="center">
@@ -134,7 +144,8 @@ done
 - **Shared batches.** Short recordings that arrive while the GPU is busy wait for its next pass. The next batch
   takes the one that waited longest and as many others of about its length as fit: up to 450 seconds of audio in
   one pass. Long recordings go in the base model's own batches of 16 pieces and take turns with the shared ones,
-  so a voice message never waits behind a meeting.
+  so a voice message never waits behind a meeting. The first batch of a new long recording goes before the next
+  ones of the others: its reader has no text yet.
 - **The same transcripts in any batch.** On a GPU, fp16 rounds the last bit differently in batches of different
   shapes, and a close choice between two labels can turn over. The batched search measures how far each choice
   led. A piece with a choice inside the rounding noise is computed again alone, exactly as the base model
@@ -142,9 +153,11 @@ done
   search decides. A rare tie can still slip past the check: we estimate one short recording in 80,000 to 200,000.
 - **The search of a whole batch runs on the GPU.** The base model's search moves each piece through Python lists.
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
+  The GPU records these steps when the service starts and repeats them with one command (CUDA Graphs), so the CPU
+  does not send each of them again.
 - **Encoder and search as a conveyor.** The encoder is a few large GPU commands, the search thousands of small
   ones. Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
-  the next.
+  the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
 - **Only what is served is computed.** The model has two output heads; the service runs only `e2e`, the one it
   answers with.
 - **Nothing else stands in the GPU's way.** ffmpeg decodes into memory at a lower CPU priority, the voice
@@ -240,6 +253,8 @@ data: {"type":"transcript.text.delta","delta":"..."}
 data: {"type":"transcript.text.done","text":"...","usage":{"type":"duration","seconds":3600.0}}
 ```
 
+Through LiteLLM a stream needs LiteLLM 1.110.0 or newer: older versions return all events as one string.
+
 ### Just the image
 
 One computer with an NVIDIA GPU is enough, a home one too: the published image runs without the repository and
@@ -304,11 +319,12 @@ trace. A million requests make 1.6 GB, so for a long run use compose: it keeps a
 | `model` | Required, as in OpenAI's API. Any name of up to 128 characters: the service runs one model |
 | `language` | `kk`, `ru`, `en` or `auto`, the default. A named language is more exact |
 | `response_format` | `json` (default), `text`, `verbose_json` with timed segments, `srt` or `vtt` |
-| `timestamp_granularities[]` | `segment` or `word`. `verbose_json` always has segments; `word` adds `words` and needs `verbose_json` |
-| `stream` | `true`: server-sent events, with `json` or `text`. While the model works, an event or a `: ping` comes at least every 2 s |
+| `timestamp_granularities[]` | `segment` or `word`. `verbose_json` always has segments; `word` adds `words` and needs `verbose_json` without a stream |
+| `stream` | `true`: server-sent events with the text, for `json`, `text` or `verbose_json`. While the model works, an event or a `: ping` comes at least every 2 s |
 
 Word times are seconds from the start of the file, rounded to the millisecond. Each word starts and ends at the
-edge of a model frame, about 40 ms long.
+edge of a model frame, about 40 ms long. In a shared batch an edge may fall one frame earlier or later than the
+base model's; the words are the same.
 
 ```sh
 curl http://127.0.0.1:8000/api/asr/v1/audio/transcriptions \
@@ -413,7 +429,7 @@ in `.env.example`. GitHub then builds the image and publishes it. Run by hand, t
 backend/
   src/asr/api/         HTTP: the OpenAI-compatible route, access rules, errors, health, telemetry
   src/asr/inference/   the model without HTTP: decode, cut, batch, run, search, join
-  src/asr/cli/         asr-transcribe and asr-compare
+  src/asr/cli/         asr-transcribe, asr-compare and asr-latency
   src/asr/settings/    the environment and the defaults
   tests/               mirrors src/
   Dockerfile           two stages, base images pinned by digest
@@ -443,6 +459,9 @@ records, in short:
 | ADR 0017 | Attention without cuDNN, for the service and the base model alike |
 | ADR 0018 | Word timestamps: the search keeps the frame of every label, and words are timed from those frames as the base model times them |
 | ADR 0019 | A long recording is cut and queued while it is decoded, with the base model's own voice detector calls and batches |
+| ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
+| ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
+| ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
 
 ## Model and data
 

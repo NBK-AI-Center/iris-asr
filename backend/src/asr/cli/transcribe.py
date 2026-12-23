@@ -39,6 +39,7 @@ import torch
 from gigaam.model import LONGFORM_THRESHOLD
 from prometheus_client import REGISTRY
 
+from asr.cli.manifest import Entry, entries_of
 from asr.inference.audio import (
     SAMPLE_RATE,
     AudioTooLong,
@@ -54,22 +55,12 @@ from asr.settings import Audio, Batching, Model, Segmentation, Settings
 
 # The grid of gigaam's transcribe_longform for a VAD given as a function.
 VAD_STEP = 0.04
-AUDIO = frozenset({".wav", ".mp3", ".ogg", ".opus", ".flac", ".m4a", ".mp4", ".webm"})
 # Records on their way at once: more than the largest batch takes.
 AHEAD = 1_024
 GIB = 1 << 30
 
 # A record's transcript per head, or the name of the error that stopped it.
 type Outcome = dict[str, Transcript] | str
-
-
-@dataclass(frozen=True, slots=True)
-class Entry:
-    """One record of the manifest: its name as written there, its file, its language."""
-
-    name: str
-    path: Path
-    language: str
 
 
 @dataclass(slots=True)
@@ -111,32 +102,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             asyncio.run(run_fast(entries, args.model, settings, out))
     return 0
-
-
-def entries_of(source: Path, language: str) -> list[Entry]:
-    """The records of a JSONL manifest, or every audio file of a folder."""
-    if source.is_dir():
-        return [
-            Entry(path.relative_to(source).as_posix(), path, language)
-            for path in sorted(source.rglob("*"))
-            if path.is_file() and path.suffix.lower() in AUDIO
-        ]
-    entries = []
-    for number, text in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-        if not text.strip():
-            continue
-        item = json.loads(text)
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            raise SystemExit(f"{source}:{number}: a line needs a 'path'")
-        path = Path(item["path"])
-        entries.append(
-            Entry(
-                item["path"],
-                path if path.is_absolute() else source.parent / path,
-                str(item.get("language") or language),
-            )
-        )
-    return entries
 
 
 async def run_fast(

@@ -32,7 +32,7 @@ async def finish(transcriber: Transcriber, record: bytes) -> None:
         pass
 
 
-@pytest.mark.parametrize("step", ["short_files", "long_files", "cutter"])
+@pytest.mark.parametrize("step", ["files", "cutter"])
 async def test_a_long_step_says_it_is_still_working(identity, step):
     """A sign of life at least every ping_seconds."""
     app = app_for(quiet_settings(stream=Stream(ping_seconds=PING)))
@@ -41,7 +41,7 @@ async def test_a_long_step_says_it_is_still_working(identity, step):
         async with asyncio.timeout(5), serving(app, identity):
             whole = app.state.transcriber
             transcriber = replace(whole, intake=replace(whole.intake, **{step: held}))
-            record = LONG if step in {"long_files", "cutter"} else SILENCE
+            record = LONG if step == "cutter" else SILENCE
             async with aclosing(transcriber.transcribe(record, "kk")) as steps:
                 async for event in steps:
                     seen.append(type(event).__name__)
@@ -91,7 +91,7 @@ async def test_a_client_that_leaves_while_its_file_is_decoded_leaves_nothing(ide
     with HeldThreads() as held:
         async with asyncio.timeout(5), serving(app, identity):
             whole = app.state.transcriber
-            intake = replace(whole.intake, short_files=held)
+            intake = replace(whole.intake, files=held)
             transcriber = replace(whole, intake=intake)
             steps = transcriber.transcribe(SILENCE, "kk")
             await anext(steps)

@@ -577,7 +577,7 @@
           },
           "stream": {
             "default": false,
-            "description": "Server-sent events: transcript.text.delta as segments are ready, then transcript.text.done. Only with json or text.",
+            "description": "Server-sent events: transcript.text.delta as segments are ready, then transcript.text.done. Only with json, text or verbose_json, and in all of them the events carry the text only.",
             "title": "Stream",
             "type": "boolean"
           },
@@ -610,7 +610,7 @@
             "title": "Chunking Strategy"
           },
           "timestamp_granularities[]": {
-            "description": "verbose_json always has segments. word adds `words`, each word with its start and end; only with verbose_json.",
+            "description": "verbose_json always has segments. word adds `words`, each word with its start and end; only with verbose_json and without a stream.",
             "items": {
               "$ref": "#/components/schemas/Granularity"
             },

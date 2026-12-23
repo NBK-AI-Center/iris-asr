@@ -113,43 +113,99 @@ async def test_short_records_share_a_batch():
     ]
 
 
+@pytest.mark.parametrize("kind", ["wav", "flac"])
+@pytest.mark.parametrize(("samples", "long"), [(480_000, False), (480_001, True)])
+async def test_a_record_is_long_from_the_first_sample_past_30_s(
+    tmp_path, kind, samples, long
+):
+    """As for gigaam: transcribe() refuses it, transcribe_longform() cuts it."""
+    path = tmp_path / "record.wav"
+    speech = tiny.speech(31.0, seed=6)[:samples]
+    soundfile.write(path, speech, 16_000, subtype="PCM_16")
+    if kind == "flac":
+        path = encode(path, tmp_path / "record.flac", "-c:a", "flac")
+    async with asyncio.timeout(5), running(opened(), quiet_settings()) as intake:
+        transcript = await (await intake.take(path, "kk")).finished()
+
+    assert transcript.duration == samples / 16_000
+    assert (len(transcript.segments) > 1) == long
+
+
+async def test_a_file_is_decoded_once():
+    """A long record too: ffmpeg does not stop at 30 s to begin again."""
+    with HeldThreads() as files:
+        files.go.set()
+        async with asyncio.timeout(5), running(opened(), quiet_settings()) as intake:
+            watched = replace(intake, files=files)
+            for source in (SHORT, LONG):
+                await (await watched.take(source, "kk")).finished()
+
+    assert files.given == 2
+
+
 async def test_a_long_record_waits_for_room_and_a_short_one_does_not():
     """While the queue is full, the sound of a long record stays the file it came as."""
     engine = FakeEngine(holds=["exact"])
     settings = quiet_settings(batching=Batching(max_queue_seconds=1))
-    with HeldThreads() as long_files:
-        long_files.go.set()
+    with HeldThreads() as files:
+        files.go.set()
         async with asyncio.timeout(5), running(opened(engine), settings) as intake:
-            watched = replace(intake, long_files=long_files)
+            watched = replace(intake, files=files)
             first = await watched.take(SHORT, "kk")
-            waiting = asyncio.create_task(watched.take(LONG, "kk"))
-            await engine.started.wait()
+            waiting = await watched.take(LONG, "kk")
             second = await watched.take(SHORT, "ru")
-            assert long_files.given == 0
+            # The long one is read up to 30 s, and no further.
+            assert files.given == 3
+            assert not waiting.said
 
             engine.go.set()
-            for queued in [first, second, await waiting]:
+            for queued in [first, second, waiting]:
                 await queued.finished()
 
-    assert long_files.given == 1
+    assert files.given == 4
 
 
 async def test_a_long_record_keeps_its_turn_until_its_pieces_are_in_the_queue():
     """Decoded sound is large: no more records hold it than there are turns."""
     settings = quiet_settings(audio=Audio(decode_workers=1))
-    with HeldThreads() as long_files, HeldThreads() as cutter:
-        long_files.go.set()
+    with HeldThreads() as files, HeldThreads() as cutter:
+        files.go.set()
         async with asyncio.timeout(5), running(opened(), settings) as intake:
-            held = replace(intake, long_files=long_files, cutter=cutter)
-            both = asyncio.gather(held.take(LONG, "kk"), held.take(LONG, "ru"))
+            held = replace(intake, files=files, cutter=cutter)
+            both = [await held.take(LONG, "kk"), await held.take(LONG, "ru")]
             await cutter.started.wait()
-            assert long_files.given == 1
+            # The second one is read up to 30 s, to know that it is long.
+            assert files.given == 2
 
             cutter.go.set()
-            for queued in await both:
+            for queued in both:
                 await queued.finished()
 
-    assert long_files.given == 2
+    assert files.given == 3
+
+
+async def test_a_client_that_leaves_while_the_first_30_s_are_read_stops_its_ffmpeg(
+    tmp_path, monkeypatch
+):
+    fake = held_ffmpeg(tmp_path, tiny.speech(60.0, seed=7), seconds=10.0)
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    with HeldThreads() as files:
+        async with running(opened(), quiet_settings()) as intake:
+            taking = asyncio.create_task(
+                replace(intake, files=files).take(flac(tmp_path), "kk")
+            )
+            await files.started.wait()
+
+            taking.cancel()
+            await asyncio.wait({taking})
+            try:
+                # The thread ends, though this ffmpeg waits for its "go" for ever.
+                async with asyncio.timeout(5):
+                    await asyncio.to_thread(files.shutdown)
+            finally:
+                (tmp_path / "go").touch()
+
+    assert taking.cancelled()
 
 
 async def test_the_queue_stops_with_the_block():
@@ -191,17 +247,15 @@ async def test_a_long_record_nobody_needs_stops_its_ffmpeg(tmp_path, monkeypatch
     monkeypatch.setattr(audio, "FFMPEG", str(fake))
     engine = FakeEngine(holds=["exact"])
     settings = quiet_settings(segmentation=EARLY)
-    with ThreadPoolExecutor(1) as long_files:
+    with ThreadPoolExecutor(1) as files:
         async with asyncio.timeout(10), running(opened(engine), settings) as intake:
-            queued = await replace(intake, long_files=long_files).take(
-                flac(tmp_path), "kk"
-            )
+            queued = await replace(intake, files=files).take(flac(tmp_path), "kk")
             await engine.started.wait()
             ffmpeg = int((tmp_path / "pid").read_text())
 
             queued.drop()
             # The decode ends once ffmpeg is stopped.
-            await asyncio.to_thread(long_files.shutdown)
+            await asyncio.to_thread(files.shutdown)
 
             assert not running_process(ffmpeg)
             assert queued.record.cancelled()

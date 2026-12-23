@@ -1,14 +1,8 @@
 """Greedy RNN-T decoding of a whole batch on the card, and which texts are sure.
 
-The search is gigaam's own (decoding.RNNTGreedyDecoding): score a window of frames, take
-the first one that is not blank, move the prediction network on. There each piece goes
-through Python lists; here all pieces move together in tensors, and the CPU looks at the
-card once in STEPS steps. For word times each label keeps the frame that said it, as
-gigaam's token frames do; a batch nobody asked them for skips that copy.
-
-A step is a few dozen small commands, and the CPU takes longer to send each than the
-card to run it. So a step sends only what the next one needs and keeps what it scored;
-whether a text is sure is judged once at the end, for all steps together.
+The search is gigaam's own (decoding.RNNTGreedyDecoding), but the pieces move together
+in tensors, not one by one through Python lists. A card records STEPS steps once, when
+the process starts, and repeats them with one command (ADR 0022).
 
 Batches of other shapes round the last bit differently, so every score carries a little
 noise. A label that leads by more than the noise wins in any batch. A closer lead is a
@@ -17,8 +11,9 @@ later, after which both ways meet again. A piece with any other tie is not sure,
 engine.py computes it the way gigaam does (ADR 0012).
 """
 
-from dataclasses import dataclass, fields
-from typing import Any
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import torch
 from torch import Tensor
@@ -28,6 +23,8 @@ WINDOW = 8
 # Steps between two looks at the card: each look makes the CPU wait for it. Steps after
 # the last frame change nothing.
 STEPS = 8
+# Runs before the recording: in the first ones cuDNN and PyTorch get ready.
+WARM_UPS = 3
 NOTHING = -1
 
 
@@ -43,14 +40,13 @@ class Hypothesis:
     sure: bool
 
 
-@dataclass(frozen=True, slots=True)
-class Steps:
+class Steps(NamedTuple):
     """What the steps scored and chose, step by step, for each piece."""
 
     # Where the window started.
     position: Tensor
-    # The three best scores and their labels in each column: the frame before the
-    # window, the window, the frame after it.
+    # In each column (the frame before the window, the window, the frame after it) the
+    # three best scores, and the labels of the first two.
     best: Tensor
     label: Tensor
     # Frames passed; whether a label was found, and which (blank if none).
@@ -59,6 +55,136 @@ class Steps:
     token: Tensor
     # max_symbols labels in one frame: the search left it.
     full: Tensor
+
+
+class _State(NamedTuple):
+    """Where the search stands in each piece."""
+
+    position: Tensor
+    # Labels said in this frame so far.
+    repeats: Tensor
+    # What the prediction network remembers, and what the joint reads of it.
+    hidden: Tensor
+    cell: Tensor
+    predicted: Tensor
+
+    def move(self, state: _State) -> None:
+        """Stands where that state does; the tensors stay the same."""
+        for ours, theirs in zip(self, state, strict=True):
+            ours.copy_(theirs)
+
+
+class Walk:
+    """The steps of the search over a batch of up to `rows` pieces.
+
+    What the steps read and write stays in its place: so a card can record them once and
+    repeat them for any batch that fits. A batch writes over the one before, so a walk
+    belongs to one thread.
+    """
+
+    def __init__(self, head: Any, max_symbols: int, rows: int, room: Tensor) -> None:
+        self.head, self.max_symbols, self.rows = head, max_symbols, rows
+        # The frames of the batch (frames, width), one piece after another. The walks of
+        # one thread may share this room.
+        self.room = room
+        numbers = torch.arange(rows, device=room.device)
+        self._numbers = numbers
+        # Where each piece begins in the room, its last place there, its own frames.
+        self._first = torch.zeros_like(numbers)
+        self._last = numbers.new_zeros(())
+        self._lengths = torch.zeros_like(numbers)
+        self._noise = room.new_zeros(())
+        # The window, and a frame on each side: a tie at its edge is judged by both.
+        self._offsets = torch.arange(-1, WINDOW + 1, device=room.device)
+        output, (hidden, cell) = head.decoder.predict(None, None, batch_size=rows)
+        nothing = torch.zeros_like(numbers)
+        self._start = _State(nothing, nothing, hidden, cell, head.joint.pred(output))
+        self._state = _State(*(tensor.clone() for tensor in self._start))
+        # The recorded steps, and where they leave what they gave.
+        self._recorded: tuple[torch.cuda.CUDAGraph, Steps, Tensor] | None = None
+
+    def fits(self, frames: Tensor) -> bool:
+        count, size, _ = frames.shape
+        return count <= self.rows and count * size <= len(self.room)
+
+    def record(self, memory: Any) -> None:
+        """From now on the card repeats the steps by one command. While it records them,
+        nothing else may run on it. memory: what the walks of one thread share, as they
+        never run at once (torch.cuda.graph_pool_handle)."""
+        for _ in range(WARM_UPS):
+            self.advance()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, memory, torch.cuda.current_stream()):
+            steps, going = self.advance()
+        self._recorded = graph, steps, going
+
+    def run(self, frames: Tensor, lengths: Tensor, noise: float) -> Steps:
+        """The search over one batch (pieces, frames, width), from the start."""
+        count, size, _ = frames.shape
+        self.room[: count * size] = frames.flatten(0, 1)
+        # A row without a piece has no frames of its own: it says nothing, whatever it
+        # reads.
+        self._first.copy_((self._numbers * size).clamp_max(len(self.room) - size))
+        self._last.fill_(size - 1)
+        self._lengths.zero_()
+        self._lengths[:count] = lengths
+        self._noise.fill_(noise)
+        self._state.move(self._start)
+        taken: list[Steps] = []
+        more = True
+        while more:
+            if self._recorded is None:
+                steps, going = self.advance()
+            else:
+                graph, steps, going = self._recorded
+                graph.replay()
+            # Copies: the next steps leave theirs in the same place.
+            taken.append(Steps(*(tensor[:, :count].clone() for tensor in steps)))
+            more = bool(going)
+        return Steps(*(torch.cat(parts) for parts in zip(*taken, strict=True)))
+
+    def advance(self) -> tuple[Steps, Tensor]:
+        """STEPS steps, and whether any piece has frames after them. This is what a card
+        records: nothing here may read a tensor or depend on the batch."""
+        state = self._state
+        taken: list[Steps] = []
+        for _ in range(STEPS):
+            state, step = self._step(state)
+            taken.append(step)
+        # Before the state moves on: the first step points into it.
+        steps = Steps(*(torch.stack(parts) for parts in zip(*taken, strict=True)))
+        self._state.move(state)
+        return steps, (state.position < self._lengths).any()
+
+    def _step(self, state: _State) -> tuple[_State, Steps]:
+        joint, predictor = self.head.joint, self.head.decoder
+        blank = predictor.blank_id
+        frame = state.position[:, None] + self._offsets
+        index = self._first[:, None] + frame.clamp_min(0).minimum(self._last)
+        best, label = _three_best(joint.joint_net(self.room[index] + state.predicted))
+        top = label[..., 0]
+        inside = frame < self._lengths[:, None]
+        speaks = ((top != blank) & inside)[:, 1:-1]
+        found = speaks.any(1)
+        # A tie in the last frame waits: the next window shows what comes after it.
+        tie = (best[:, -2, 0] - best[:, -2, 1] < self._noise) & inside[:, -2]
+        ahead = torch.where(
+            found, speaks.int().argmax(1), torch.where(tie, WINDOW - 1, WINDOW)
+        )
+        token = torch.where(found, top[:, 1:].gather(1, ahead[:, None])[:, 0], blank)
+        output, (hidden, cell) = predictor.predict(
+            token[:, None], (state.hidden, state.cell), batch_size=self.rows
+        )
+        repeats = torch.where(found, torch.where(ahead > 0, 1, state.repeats + 1), 0)
+        full = repeats >= self.max_symbols
+        after = _State(
+            state.position + ahead + full,
+            repeats.masked_fill(full, 0),
+            torch.where(found[None, :, None], hidden, state.hidden),
+            torch.where(found[None, :, None], cell, state.cell),
+            torch.where(found[:, None, None], joint.pred(output), state.predicted),
+        )
+        return after, Steps(state.position, best, label, ahead, found, token, full)
 
 
 def project(head: Any, encoded: Tensor) -> Tensor:
@@ -76,16 +202,22 @@ def greedy(
     noise: float,
     *,
     timed: bool,
+    recorded: Iterable[Walk] = (),
 ) -> list[Hypothesis]:
     """What gigaam's greedy search finds in each row of frames (pieces, frames, width),
     the encoder's output after project().
 
     noise: how far rounding may move the lead of one label over another. timed: each
-    label keeps the frame it was said in.
+    label keeps the frame it was said in. recorded: the walks this thread has recorded,
+    from small to large; a batch that fits in none of them gets a walk of its own size.
     """
-    steps = _walk(head, frames, lengths, max_symbols, noise)
-    if steps is None:
-        return [Hypothesis([], [], sure=True)] * len(frames)
+    count, size, width = frames.shape
+    if not size:
+        return [Hypothesis([], [], sure=True)] * count
+    walk = next((walk for walk in recorded if walk.fits(frames)), None)
+    if walk is None:
+        walk = Walk(head, max_symbols, count, frames.new_empty(count * size, width))
+    steps = walk.run(frames, lengths, noise)
     found = torch.where(steps.found, steps.token, NOTHING)
     if not timed:
         said = found.T.tolist()
@@ -108,58 +240,16 @@ def greedy(
     ]
 
 
-def _walk(
-    head: Any, frames: Tensor, lengths: Tensor, max_symbols: int, noise: float
-) -> Steps | None:
-    """The search itself; None if no piece has a frame."""
-    joint, predictor = head.joint, head.decoder
-    blank = predictor.blank_id
-    count, size, width = frames.shape
-    # The window, and a frame on each side: a tie at its edge is judged by both.
-    offsets = torch.arange(-1, WINDOW + 1, device=frames.device)
-    position = torch.zeros(count, dtype=torch.long, device=frames.device)
-    repeats = torch.zeros_like(position)
-    output, (hidden, cell) = predictor.predict(None, None, batch_size=count)
-    predicted = joint.pred(output)
-    taken: list[Steps] = []
-    while bool((position < lengths).any()):
-        for _ in range(STEPS):
-            frame = position[:, None] + offsets
-            index = frame.clamp(0, size - 1)[..., None].expand(-1, -1, width)
-            best, label = joint.joint_net(frames.gather(1, index) + predicted).topk(3)
-            top = label[..., 0]
-            inside = frame < lengths[:, None]
-            speaks = ((top != blank) & inside)[:, 1:-1]
-            found = speaks.any(1)
-            # A tie in the last frame waits: the next window shows what comes after it.
-            tie = (best[:, -2, 0] - best[:, -2, 1] < noise) & inside[:, -2]
-            ahead = torch.where(
-                found,
-                speaks.int().argmax(1),
-                torch.where(tie, WINDOW - 1, WINDOW),
-            )
-            token = torch.where(
-                found, top[:, 1:].gather(1, ahead[:, None])[:, 0], blank
-            )
-            output, (new_hidden, new_cell) = predictor.predict(
-                token[:, None], (hidden, cell), batch_size=count
-            )
-            hidden = torch.where(found[None, :, None], new_hidden, hidden)
-            cell = torch.where(found[None, :, None], new_cell, cell)
-            predicted = torch.where(found[:, None, None], joint.pred(output), predicted)
-            repeats = torch.where(found, torch.where(ahead > 0, 1, repeats + 1), 0)
-            full = repeats >= max_symbols
-            repeats = repeats.masked_fill(full, 0)
-            taken.append(Steps(position, best, label, ahead, found, token, full))
-            position = position + ahead + full
-    if not taken:
-        return None
-    return Steps(
-        *(
-            torch.stack([getattr(step, field.name) for step in taken])
-            for field in fields(Steps)
-        )
-    )
+def _three_best(scores: Tensor) -> tuple[Tensor, Tensor]:
+    """The three best scores of each row, and the labels of the first two.
+
+    Not topk: once recorded, it may reach outside its memory (ADR 0022).
+    """
+    first, top = scores.max(-1, keepdim=True)
+    others = scores.scatter(-1, top, -torch.inf)
+    second, runner_up = others.max(-1, keepdim=True)
+    third = others.scatter_(-1, runner_up, -torch.inf).amax(-1, keepdim=True)
+    return torch.cat((first, second, third), -1), torch.cat((top, runner_up), -1)
 
 
 def _doubts(steps: Steps, lengths: Tensor, blank: int, noise: float) -> Tensor:

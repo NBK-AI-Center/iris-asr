@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from itertools import count
 from pathlib import Path
 
 import numpy as np
@@ -227,21 +228,59 @@ def test_ffmpeg_gets_none_of_the_services_secrets(tmp_path, monkeypatch, source)
     assert DECODER.from_path(path).tolist() == [0.0]
 
 
-def test_samples_come_while_ffmpeg_decodes(tmp_path):
-    """The samples decoded so far, again and again; they never change after."""
-    source = tmp_path / "long.wav"
-    soundfile.write(source, tiny.speech(60.0, seed=4), 44_100, subtype="PCM_16")
-    path = encode(source, tmp_path / "long.flac", "-c:a", "flac")
+@pytest.mark.parametrize("rate", [16_000, 44_100])
+def test_samples_come_at_the_marks(tmp_path, rate):
+    """From soundfile (16 kHz) and from ffmpeg: up to each mark inside the record, and
+    they never change after."""
+    path = tmp_path / "long.wav"
+    soundfile.write(path, tiny.speech(60.0, seed=4), rate, subtype="PCM_16")
+    whole = DECODER.from_path(path)
     seen: list[np.ndarray] = []
+    progress = Progress(seen.append, count(100_160, 100_000))
 
-    samples = DECODER.from_path(path, Progress(lambda so_far: seen.append(so_far)))
+    samples = DECODER.from_path(path, progress)
 
+    np.testing.assert_array_equal(samples, whole)
+    assert [so_far.size for so_far in seen] == list(range(100_160, whole.size, 100_000))
     assert len(seen) > 1
-    assert [a.size for a in seen] == sorted({a.size for a in seen})
     for so_far in seen:
         assert np.shares_memory(so_far, samples)
-        np.testing.assert_array_equal(so_far, samples[: so_far.size])
-    np.testing.assert_array_equal(samples, DECODER.from_path(path))
+
+
+@pytest.mark.parametrize("rate", [16_000, 44_100])
+def test_a_mark_passed_already_is_told_at_once_and_one_past_the_end_never(
+    tmp_path, rate
+):
+    path = tmp_path / "short.wav"
+    soundfile.write(path, tiny.speech(1.0, seed=4), rate, subtype="PCM_16")
+    size = DECODER.from_path(path).size
+    seen: list[int] = []
+    marks = (300, 100, size, size + 1)
+
+    DECODER.from_path(path, Progress(lambda so_far: seen.append(so_far.size), marks))
+
+    assert seen == [300, 100, size]
+
+
+def test_samples_that_come_slowly_come_whole(tmp_path, monkeypatch, source):
+    # Seven bytes at a time, and silences longer than a read lasts.
+    fake = fake_ffmpeg(
+        tmp_path,
+        "data = struct.pack('<8f', *range(8))\n"
+        "for start in range(0, len(data), 7):\n"
+        "    os.write(1, data[start:start + 7])\n"
+        "    time.sleep(0.12 if start == 14 else 0.01)\n",
+    )
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    path = encode(source, tmp_path / "a.flac", "-c:a", "flac")
+    seen: list[list[float]] = []
+
+    samples = DECODER.from_path(
+        path, Progress(lambda so_far: seen.append(so_far.tolist()), (2, 5, 9))
+    )
+
+    assert samples.tolist() == list(range(8))
+    assert seen == [[0, 1], [0, 1, 2, 3, 4]]
 
 
 def test_a_stop_ends_the_decode_at_once(tmp_path, monkeypatch, source):
@@ -253,7 +292,7 @@ def test_a_stop_ends_the_decode_at_once(tmp_path, monkeypatch, source):
         "time.sleep(60)\n",
     )
     monkeypatch.setattr(audio, "FFMPEG", str(fake))
-    progress = Progress(lambda _: progress.stop.set())
+    progress = Progress(lambda _: progress.stop.set(), (1,))
     path = encode(source, tmp_path / "a.flac", "-c:a", "flac")
     started = time.monotonic()
 
@@ -263,12 +302,28 @@ def test_a_stop_ends_the_decode_at_once(tmp_path, monkeypatch, source):
     assert time.monotonic() - started < 10
 
 
+def test_a_stop_ends_the_reading_of_a_wav_at_its_next_mark():
+    seen: list[int] = []
+
+    def heard(so_far: np.ndarray) -> None:
+        seen.append(so_far.size)
+        progress.stop.set()
+
+    progress = Progress(heard, (100, 200, 300))
+
+    with pytest.raises(Stopped):
+        DECODER.from_bytes(wav(tiny.speech(1.0, seed=3)), progress)
+
+    assert seen == [100]
+
+
 def test_samples_that_are_not_numbers_never_leave_a_decode_in_progress():
     samples = tiny.speech(1.0, seed=3).astype(np.float32)
-    samples[100] = np.nan
+    samples[150] = np.nan
     seen: list[np.ndarray] = []
+    progress = Progress(seen.append, (100, 200, 300))
 
     with pytest.raises(AudioUnreadable):
-        DECODER.from_bytes(wav(samples, subtype="FLOAT"), Progress(seen.append))
+        DECODER.from_bytes(wav(samples, subtype="FLOAT"), progress)
 
-    assert seen == []
+    assert [so_far.size for so_far in seen] == [100]

@@ -1,15 +1,12 @@
 """A record's way to the model: ffmpeg, the VAD, the queue.
 
-Every file is first read up to 30 s. If it ends there, it is one piece, as transcribe()
-takes it, and goes to the queue at once: a voice message does not wait behind meetings.
+A file that ends within 30 s is one piece, as transcribe() takes it. A longer one goes
+the way of transcribe_longform(), but it is cut while ffmpeg decodes it: the first texts
+come before the rest is decoded (ADR 0019).
 
-A longer one goes the way of transcribe_longform(), and its decoded audio is large: 230
-MB an hour. So only a few such records are decoded at once, and none while the model
-has enough to do; the others wait as the files they came as (ADR 0013). Such a record is
-cut while ffmpeg decodes it, and each of gigaam's batches of its pieces goes to the
-queue once it is full: the first texts come while the rest is decoded (ADR 0019).
-
-The service and asr-transcribe take the same way.
+Decoded audio is large, 230 MB an hour, so only a few long records are decoded at once,
+and none while the model has enough to do (ADR 0013). A record that has to wait is kept
+as the file it came as and read anew; the others are decoded once (ADR 0020).
 """
 
 import asyncio
@@ -18,17 +15,22 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from pathlib import Path
+from traceback import clear_frames
 from typing import Any
 
 import numpy as np
 
-from asr.inference.audio import SAMPLE_RATE, AudioTooLong, Decoder, Progress
+from asr.inference.audio import SAMPLE_RATE, Decoder, Progress
 from asr.inference.batching import LongRecord, MicroBatcher
 from asr.inference.engine import PIECE_SECONDS, Chunk, OpenedModel, stream_of_its_own
 from asr.inference.segmentation import Cut, Piece
 from asr.inference.transcript import Record, Said, Transcript, assemble, whole
 from asr.settings import Segmentation, Settings
+
+# A record of more samples than this is a long one.
+SHORT = PIECE_SECONDS * SAMPLE_RATE
 
 
 class Queued:
@@ -57,8 +59,9 @@ class Queued:
         return queued
 
     def follow(self, work: Coroutine[Any, Any, Record]) -> None:
-        """The pieces come from this work, which gives the record at its end."""
-        self._work = asyncio.create_task(work, name="asr-long-record")
+        """The pieces come from this work, which gives the record at its end. It
+        starts here and now: a turn that is free is its own when follow returns."""
+        self._work = asyncio.create_task(work, name="asr-long-record", eager_start=True)
         self._work.add_done_callback(self._ended)
 
     def add(self, said: list[asyncio.Future[Said]]) -> None:
@@ -90,6 +93,9 @@ class Queued:
         if work.cancelled():
             self.record.cancel()
         elif (error := work.exception()) is not None:
+            # The frames it came through hold the sound, and this object, which holds
+            # the error: that ring too would wait for the garbage collector.
+            clear_frames(error.__traceback__)
             waiting: list[asyncio.Future[Any]] = [*self.said, self.record]
             for item in waiting:
                 if not item.done():
@@ -107,21 +113,60 @@ class Queued:
             self._news = asyncio.get_running_loop().create_future()
 
 
+class _Reading:
+    """A file while ffmpeg reads it in a thread, followed from the event loop."""
+
+    def __init__(
+        self,
+        files: Executor,
+        decoder: Decoder,
+        source: bytes | Path,
+        marks: Iterable[int],
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        # The samples up to each mark, then None: ffmpeg is done, well or not.
+        news: asyncio.Queue[np.ndarray | None] = asyncio.Queue()
+        self.news = news
+
+        def heard(samples: np.ndarray) -> None:
+            # Runs in ffmpeg's thread. Not self.news: a reading that holds itself keeps
+            # its sound, 230 MB an hour, until the garbage collector comes.
+            loop.call_soon_threadsafe(news.put_nowait, samples)
+
+        self._progress = Progress(heard, marks)
+        # The whole record, or what the file fails with.
+        self.samples: asyncio.Future[np.ndarray] = loop.run_in_executor(
+            files, _decode, decoder, source, self._progress
+        )
+        self.samples.add_done_callback(self._ended)
+
+    def stop(self) -> None:
+        """Nobody needs the rest: ffmpeg stops, if it still runs."""
+        self._progress.stop.set()
+        self.samples.cancel()
+
+    def _ended(self, samples: asyncio.Future[np.ndarray]) -> None:
+        # Seen: asyncio does not log the error of a reading nobody waits for any more.
+        if not samples.cancelled():
+            samples.exception()
+        self.news.put_nowait(None)
+
+
 @dataclass(frozen=True, slots=True)
 class Intake:
     """Takes records in. running() makes one per process."""
 
-    short: Decoder
-    long: Decoder
+    decoder: Decoder
     vad: Any
     segmentation: Segmentation
     batcher: MicroBatcher
-    # ffmpeg runs in both, several files at once.
-    short_files: Executor
-    long_files: Executor
+    # ffmpeg runs here, several files at once: as many threads as looks and turns.
+    files: Executor
     # The VAD runs here, one record at a time, on a stream of the card of its own: it
     # does not wait for the encoder's batches, nor they for it.
     cutter: Executor
+    # Files whose first 30 s are read at once: no long record holds a place here.
+    looks: asyncio.Semaphore
     # A long record keeps its turn until its pieces are in the queue.
     turns: asyncio.Semaphore
 
@@ -130,26 +175,45 @@ class Intake:
     ) -> Queued:
         """Decodes a file, cuts it and puts its pieces in the queue; a long record's
         come while it is decoded. words: the model times the words."""
-        loop = asyncio.get_running_loop()
-        try:
-            samples = await loop.run_in_executor(
-                self.short_files, _decode, self.short, source
+        cut = Cut(self.vad, self.segmentation)
+        async with self.looks:
+            # The first mark says that the record is long, the others are the VAD's.
+            reading = self._read(source, chain([SHORT + 1], cut.marks()))
+            try:
+                long = await reading.news.get() is not None
+            except asyncio.CancelledError:
+                reading.stop()
+                raise
+        if not long:
+            # A copy: the decoder's array has room for the longest record.
+            record = whole((await reading.samples).copy())
+            return Queued.of(
+                record, self.batcher.submit(_chunks(record.pieces, language, words))
             )
-        except AudioTooLong:
-            queued = Queued()
-            queued.follow(self._take_long(queued, source, language, words))
-            return queued
-        record = whole(samples)
-        return Queued.of(
-            record, self.batcher.submit(_chunks(record.pieces, language, words))
-        )
+        goes_on = self.batcher.has_room and not self.turns.locked()
+        if not goes_on:
+            reading.stop()
+        queued = Queued()
+        begun = reading if goes_on else None
+        queued.follow(self._take_long(queued, begun, cut, source, language, words))
+        return queued
+
+    def _read(self, source: bytes | Path, marks: Iterable[int]) -> _Reading:
+        return _Reading(self.files, self.decoder, source, marks)
 
     async def _take_long(
-        self, queued: Queued, source: bytes | Path, language: str, words: bool
+        self,
+        queued: Queued,
+        reading: _Reading | None,
+        cut: Cut,
+        source: bytes | Path,
+        language: str,
+        words: bool,
     ) -> Record:
-        """Decodes a long record and cuts it meanwhile. Each of gigaam's batches of its
-        pieces goes to the queue once it is full, as transcribe_longform() makes them:
-        fr_batch_size pieces in a row, the last batch the rest."""
+        """Cuts a long record while it is read; reading: if that goes on already. Each
+        of gigaam's batches of its pieces goes to the queue once it is full, as
+        transcribe_longform() makes them: fr_batch_size pieces in a row, the last batch
+        the rest."""
         loop = asyncio.get_running_loop()
         place = LongRecord()
         pieces: list[Piece] = []
@@ -166,62 +230,43 @@ class Intake:
                 queued.add(self.batcher.submit_long(place, chunks))
 
         async with self.turns:
-            await self.batcher.room()
-            cut = Cut(self.vad, self.segmentation)
-            news: asyncio.Queue[np.ndarray | None] = asyncio.Queue()
-
-            def heard(samples: np.ndarray) -> None:
-                # In ffmpeg's thread: the loop hears only of samples the cut can take.
-                if cut.wants(samples.size):
-                    loop.call_soon_threadsafe(news.put_nowait, samples)
-
-            async def listen(samples: np.ndarray) -> None:
-                # The VAD block by block; each block's settled pieces to the queue.
-                while cut.wants(samples.size):
-                    queue(await loop.run_in_executor(self.cutter, cut.heard, samples))
-
-            progress = Progress(heard)
-            decoding = loop.run_in_executor(
-                self.long_files, _decode, self.long, source, progress
-            )
-            decoding.add_done_callback(partial(_decoded, news))
+            if reading is None:
+                await self.batcher.room()
+                reading = self._read(source, cut.marks())
             try:
-                while (samples := await news.get()) is not None:
-                    await listen(samples)
-                samples = await decoding
-                await listen(samples)
+                while (samples := await reading.news.get()) is not None:
+                    queue(await loop.run_in_executor(self.cutter, cut.heard, samples))
+                samples = await reading.samples
                 rest = await loop.run_in_executor(self.cutter, cut.end, samples)
                 queue(rest, last=True)
             finally:
-                # The client went away or a step failed: ffmpeg stops within a TICK.
-                progress.stop.set()
-                decoding.cancel()
+                # The client went away or a step failed: the rest is not needed.
+                reading.stop()
         return Record(samples.size / SAMPLE_RATE, pieces)
 
 
 @asynccontextmanager
 async def running(model: OpenedModel, settings: Settings) -> AsyncIterator[Intake]:
     """The queue, its loop and the threads of audio, for as long as the block runs."""
-    limit, timeout = settings.audio.max_seconds, settings.audio.decode_timeout
     workers = settings.audio.decode_workers
     batcher = MicroBatcher(model.engine, settings.batching)
     own = partial(stream_of_its_own, next(model.vad.parameters()).device)
     with (
-        ThreadPoolExecutor(workers, thread_name_prefix="asr-short") as short_files,
-        ThreadPoolExecutor(workers, thread_name_prefix="asr-long") as long_files,
+        ThreadPoolExecutor(2 * workers, thread_name_prefix="asr-files") as files,
         ThreadPoolExecutor(1, thread_name_prefix="asr-vad", initializer=own) as cutter,
     ):
         serving = asyncio.create_task(batcher.serve(), name="asr-batcher")
         try:
             yield Intake(
-                short=Decoder(min(PIECE_SECONDS, limit), timeout),
-                long=Decoder(limit, timeout),
+                decoder=Decoder(
+                    settings.audio.max_seconds, settings.audio.decode_timeout
+                ),
                 vad=model.vad,
                 segmentation=settings.segmentation,
                 batcher=batcher,
-                short_files=short_files,
-                long_files=long_files,
+                files=files,
                 cutter=cutter,
+                looks=asyncio.Semaphore(workers),
                 turns=asyncio.Semaphore(workers),
             )
         finally:
@@ -229,21 +274,10 @@ async def running(model: OpenedModel, settings: Settings) -> AsyncIterator[Intak
             await asyncio.wait({serving})
 
 
-def _decode(
-    decoder: Decoder, source: bytes | Path, progress: Progress | None = None
-) -> np.ndarray:
+def _decode(decoder: Decoder, source: bytes | Path, progress: Progress) -> np.ndarray:
     if isinstance(source, Path):
         return decoder.from_path(source, progress)
     return decoder.from_bytes(source, progress)
-
-
-def _decoded(
-    news: asyncio.Queue[np.ndarray | None], decoding: asyncio.Future[np.ndarray]
-) -> None:
-    # A decode stopped after the client left fails for nobody: seen here, not logged.
-    if not decoding.cancelled():
-        decoding.exception()
-    news.put_nowait(None)
 
 
 def _chunks(pieces: Iterable[Piece], language: str, words: bool) -> list[Chunk]:

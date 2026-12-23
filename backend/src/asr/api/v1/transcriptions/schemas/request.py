@@ -12,8 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 from asr.api.schemas import LANGUAGE
 
-# Formats a stream can carry: text arrives as deltas.
-STREAMED = frozenset({"json", "text"})
+# Formats a stream can carry: text arrives as deltas. LiteLLM asks for verbose_json when
+# its client names no format (ADR 0021).
+STREAMED = frozenset({"json", "text", "verbose_json"})
 
 type Format = Literal["json", "text", "verbose_json", "srt", "vtt"]
 type Granularity = Literal["segment", "word"]
@@ -49,7 +50,8 @@ class TranscriptionForm(BaseModel):
         default=False,
         description=(
             "Server-sent events: transcript.text.delta as segments are ready, then "
-            "transcript.text.done. Only with json or text."
+            "transcript.text.done. Only with json, text or verbose_json, and in all "
+            "of them the events carry the text only."
         ),
     )
     temperature: float = Field(
@@ -67,7 +69,7 @@ class TranscriptionForm(BaseModel):
         alias="timestamp_granularities[]",
         description=(
             "verbose_json always has segments. word adds `words`, each word with its "
-            "start and end; only with verbose_json."
+            "start and end; only with verbose_json and without a stream."
         ),
     )
 
@@ -75,7 +77,7 @@ class TranscriptionForm(BaseModel):
     @classmethod
     def stream_of_text(cls, stream: bool, info: ValidationInfo) -> bool:
         if stream and info.data.get("response_format", "json") not in STREAMED:
-            raise ValueError("stream needs response_format json or text")
+            raise ValueError("stream needs response_format json, text or verbose_json")
         return stream
 
     @field_validator("timestamp_granularities")
@@ -84,6 +86,6 @@ class TranscriptionForm(BaseModel):
         cls, granularities: list[Granularity], info: ValidationInfo
     ) -> list[Granularity]:
         verbose = info.data.get("response_format", "json") == "verbose_json"
-        if "word" in granularities and not verbose:
-            raise ValueError("word timestamps need response_format verbose_json")
+        if "word" in granularities and (not verbose or info.data.get("stream")):
+            raise ValueError("words need response_format verbose_json and no stream")
         return granularities
