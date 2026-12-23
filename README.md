@@ -125,6 +125,16 @@ for set in fleurs long; do
 done
 ```
 
+`asr-latency` times a running service as its clients see it: the first text of a stream, the whole text, the
+longest wait between two texts, and the answer without a stream. Start the service as in
+[Without Docker](#without-docker), then, from the same shell:
+
+```sh
+.venv/bin/asr-latency ../long --url "http://127.0.0.1:$UVICORN_PORT/api/asr/v1"
+```
+
+It exits with 1 if a request failed or if the stream and the plain answer gave different texts.
+
 ## How it works
 
 <p align="center">
@@ -414,7 +424,7 @@ in `.env.example`. GitHub then builds the image and publishes it. Run by hand, t
 backend/
   src/asr/api/         HTTP: the OpenAI-compatible route, access rules, errors, health, telemetry
   src/asr/inference/   the model without HTTP: decode, cut, batch, run, search, join
-  src/asr/cli/         asr-transcribe and asr-compare
+  src/asr/cli/         asr-transcribe, asr-compare and asr-latency
   src/asr/settings/    the environment and the defaults
   tests/               mirrors src/
   Dockerfile           two stages, base images pinned by digest

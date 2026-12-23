@@ -11,6 +11,7 @@ import soundfile
 import torch
 
 from asr.cli import compare, transcribe
+from asr.cli.manifest import entries_of
 from asr.inference.intake import running
 from asr.inference.loader import load_asr, load_vad
 from asr.settings import Segmentation, Settings
@@ -80,7 +81,7 @@ def test_the_reference_runs_nothing_but_gigaam_on_the_clock(
     records, model_dir, monkeypatch
 ):
     """Decoding a file once more there would make gigaam look slower than it is."""
-    entries = transcribe.entries_of(records, "kk")
+    entries = entries_of(records, "kk")
     lengths = transcribe._lengths(entries, workers=2)
     model, _ = load_asr(model_dir, device="cpu", fp16_encoder=True, all_heads=True)
     vad = load_vad(model_dir, device="cpu")
@@ -121,7 +122,7 @@ def test_the_reference_batches_a_long_record_as_gigaam_does_unless_told(
 async def test_a_record_the_model_fails_on_does_not_stop_the_run(records, monkeypatch):
     """And outcomes come in the order of the records, however many are on their way."""
     monkeypatch.setattr(transcribe, "AHEAD", 2)
-    entries = transcribe.entries_of(records, "kk")[1:]
+    entries = entries_of(records, "kk")[1:]
     engine = FakeEngine(bad=[2.0])
 
     async with running(opened(engine), quiet_settings()) as intake:

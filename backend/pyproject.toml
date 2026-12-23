@@ -36,6 +36,7 @@ dependencies = [
 [project.scripts]
 asr-transcribe = "asr.cli.transcribe:main"
 asr-compare = "asr.cli.compare:main"
+asr-latency = "asr.cli.latency:main"
 
 [dependency-groups]
 dev = [

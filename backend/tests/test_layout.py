@@ -16,9 +16,10 @@ ALLOWED = [
     r"api/v\d+/[a-z_]+/schemas/(request|response)\.py",
     r"rpc/[a-z_]+/(rpc|service|codes)\.py",
     r"clients/[a-z_]+/(client|schemas)\.py",
-    # The model and the tools around it: ADR 0003, 0012 (decoding), 0013 (intake).
+    # The model and the tools around it: ADR 0003, 0012 (decoding), 0013 (intake),
+    # 0020 (latency).
     r"inference/(audio|batching|decoding|engine|intake|loader|segmentation|transcript)\.py",
-    r"cli/(transcribe|compare)\.py",
+    r"cli/(transcribe|compare|latency|manifest)\.py",
     r"(models|repositories|settings|utils)/[a-z_]+\.py",
     r"migrations/(env\.py|script\.py\.mako)",
     r"migrations/versions/\d{4}_[a-z0-9_]+\.py",
