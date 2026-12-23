@@ -9,8 +9,17 @@ import torch
 from gigaam.decoder import RNNTHead
 from gigaam.decoding import RNNTGreedyDecoding
 from torch import Tensor
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
-from asr.inference.decoding import WINDOW, Hypothesis, greedy, project
+from asr.inference.decoding import (
+    STEPS,
+    WINDOW,
+    Hypothesis,
+    Walk,
+    greedy,
+    project,
+)
 
 # The labels; the last one is blank: nothing is said. As the last label it means that
 # nothing has been said yet.
@@ -165,6 +174,98 @@ def test_without_word_times_the_search_keeps_no_frames(seed):
 
     assert [(h.labels, h.sure) for h in plain] == [(h.labels, h.sure) for h in timed]
     assert all(hypothesis.frames == [] for hypothesis in plain)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_batch_changes_nothing_in_the_next_one(seed):
+    """A card repeats one recording for every batch, over what the last one left."""
+    script = random_script(seed)
+    alone, theirs = script.ours(), script.gigaams_frames()
+    with torch.inference_mode():
+        frames = project(script.head, script.encoded)
+        room = frames.new_zeros(frames.shape[0] * frames.shape[1], frames.shape[2])
+        kept = Walk(script.head, script.symbols, PIECES + 3, room)
+
+        for part in (slice(0, 20), slice(20, PIECES), slice(0, PIECES), slice(7, 8)):
+            found = greedy(
+                script.head,
+                frames[part],
+                script.lengths[part],
+                script.symbols,
+                NOISE,
+                timed=True,
+                recorded=[kept],
+            )
+
+            assert found == alone[part]
+            assert [(piece.labels, piece.frames) for piece in found] == theirs[part]
+
+
+def test_the_steps_read_nothing_back_from_the_card():
+    """A card records them once: what the CPU read then would hold for every batch. The
+    tensors here hold no data, so whoever reads one is caught."""
+    script = random_script(4)
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        room = project(script.head, script.encoded).flatten(0, 1)
+        steps, going = Walk(script.head, script.symbols, PIECES, room).advance()
+
+    assert steps.token.shape == (STEPS, PIECES)
+    assert going.shape == ()
+
+
+def test_the_steps_never_call_topk():
+    """Recorded with topk, the search of 32 pieces and more broke the card within
+    seconds, and only beside other work: no test on a CPU can see that."""
+
+    class Commands(TorchDispatchMode):
+        def __torch_dispatch__(
+            self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+        ) -> Any:
+            names.add(func.overloadpacket.__name__)
+            return func(*args, **(kwargs or {}))
+
+    names: set[str] = set()
+    script = random_script(4)
+    with torch.inference_mode(), Commands():
+        room = project(script.head, script.encoded).flatten(0, 1)
+        Walk(script.head, script.symbols, PIECES, room).advance()
+
+    assert "amax" in names
+    assert not names & {"topk", "sort", "kthvalue"}
+
+
+def test_a_batch_goes_to_the_smallest_walk_it_fits(monkeypatch):
+    """A row without a piece costs the card as much as one with it. A batch that fits in
+    none gets a walk of its own size."""
+    script = random_script(3)
+    kept: list[Walk] = []
+    taken: list[int | None] = []
+    run = Walk.run
+
+    def seen(walk: Walk, *batch: Any) -> Any:
+        taken.append(kept.index(walk) if walk in kept else None)
+        return run(walk, *batch)
+
+    monkeypatch.setattr(Walk, "run", seen)
+    with torch.inference_mode():
+        frames = project(script.head, script.encoded)
+        half = FRAMES // 2
+        room = frames.new_zeros(PIECES * half, frames.shape[2])
+        kept += [Walk(script.head, script.symbols, rows, room) for rows in (8, 16, 32)]
+        for part in (frames[:8], frames[:9], frames, frames[:, :half]):
+            lengths = script.lengths[: len(part)].clamp_max(part.shape[1])
+            greedy(
+                script.head,
+                part,
+                lengths,
+                script.symbols,
+                NOISE,
+                timed=False,
+                recorded=kept,
+            )
+
+    assert taken == [0, 1, None, 2]
 
 
 def test_sure_means_no_other_text_is_possible():

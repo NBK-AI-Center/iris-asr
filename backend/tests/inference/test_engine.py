@@ -15,8 +15,10 @@ import torch
 from prometheus_client import REGISTRY
 from torch._subclasses.fake_tensor import DataDependentOutputException, FakeTensorMode
 
-from asr.inference import engine
+from asr.inference import decoding, engine
+from asr.inference.decoding import Walk
 from asr.inference.engine import (
+    SINGLES,
     Chunk,
     Recognizer,
     TorchEngine,
@@ -224,6 +226,39 @@ def test_each_piece_of_a_batch_hears_its_own_language(model):
     assert not torch.equal(alone[0], alone[1])
     for row, single in enumerate(alone):
         torch.testing.assert_close(mixed[row : row + 1], single)
+
+
+async def test_any_batch_of_the_service_fits_what_the_card_records(
+    model, chunks, gigaams, monkeypatch
+):
+    """The card records the search once, at the start (ADR 0022). A batch that did not
+    fit would be searched the slow way, step by step."""
+    recorded: list[int] = []
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
+    monkeypatch.setattr(Walk, "record", lambda walk, memory: recorded.append(walk.rows))
+    recognizer = Recognizer(model, NOISE)
+    largest = [Chunk(tiny.speech(30.0), "ru")] * Segmentation().fr_batch_size
+    limits = Batching()
+
+    with threads(recognizer) as torch_engine:
+        await torch_engine.record(largest, limits.max_batch_items)
+        assert recorded == [16, 32, 64, 128, SINGLES]
+        # From here on nobody makes a walk of its own.
+        monkeypatch.setattr(decoding, "Walk", None)
+        drafts = await torch_engine.shared(chunks)
+        batch = await torch_engine.exact(chunks)
+        alone = await torch_engine.alone(chunks)
+
+    assert [draft.said for draft in drafts] == batch == alone == gigaams
+    _, size, width = recognizer.hear(largest[:1]).frames.shape
+    assert recognizer.batches[0].fits(torch.empty(len(largest), size, width))
+    assert recognizer.singles[0].fits(torch.empty(SINGLES, size, width))
+    for seconds in range(1, 31):
+        items = min(limits.max_batch_items, int(limits.max_batch_seconds // seconds))
+        piece = Chunk(np.zeros(seconds * 16_000, np.float32), "ru")
+        size = recognizer.hear([piece], shared=True).frames.shape[1]
+        shared = torch.empty(items, size, width)
+        assert any(walk.fits(shared) for walk in recognizer.batches), seconds
 
 
 async def test_the_opened_model_is_warm_and_answers(

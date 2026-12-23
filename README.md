@@ -153,6 +153,8 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
   search decides. A rare tie can still slip past the check: we estimate one short recording in 80,000 to 200,000.
 - **The search of a whole batch runs on the GPU.** The base model's search moves each piece through Python lists.
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
+  The GPU records these steps when the service starts and repeats them with one command (CUDA Graphs), so the CPU
+  does not send each of them again.
 - **Encoder and search as a conveyor.** The encoder is a few large GPU commands, the search thousands of small
   ones. Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
   the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
@@ -458,6 +460,7 @@ records, in short:
 | ADR 0019 | A long recording is cut and queued while it is decoded, with the base model's own voice detector calls and batches |
 | ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
 | ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
+| ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
 
 ## Model and data
 

@@ -28,12 +28,10 @@ import structlog
 from prometheus_client import Counter, Gauge, Histogram
 
 from asr.inference.audio import SAMPLE_RATE
-from asr.inference.engine import Chunk, Engine
+from asr.inference.engine import SINGLES, Chunk, Engine
 from asr.inference.transcript import Said
 from asr.settings import Batching
 
-# Pieces computed alone in one call: the encoder runs for each, the search once for all.
-SINGLES = 8
 # Batches on their way at once: one heard, one searched. A third would only wait, and
 # hold the card's memory.
 IN_FLIGHT = 2
