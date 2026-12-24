@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from torch._subclasses.fake_tensor import DataDependentOutputException, FakeTens
 from asr.inference import decoding, engine
 from asr.inference.convolution import CpuEncoder
 from asr.inference.decoding import Walk
+from asr.inference.encoder import Encoder
 from asr.inference.engine import (
     SINGLES,
     Chunk,
@@ -26,10 +28,13 @@ from asr.inference.engine import (
     open_model,
     peak_memory,
 )
+from asr.inference.kernels import Send
+from asr.inference.search import CardWalk, weights
 from asr.inference.transcript import Said, Word
 from asr.settings import ON_CPU, Batching, Model, Segmentation
 from tests import tiny
 from tests.apps import quiet_settings
+from tests.card import CudaArithmetic, Processor, autocast, refusing, spoiled
 
 PIECES = [
     (0.05, "ru"),
@@ -277,6 +282,46 @@ async def test_any_batch_of_the_service_fits_what_the_card_records(
         size = recognizer.hear([piece], shared=True).frames.shape[1]
         shared = torch.empty(items, size, width)
         assert any(walk.fits(shared) for walk in recognizer.batches), seconds
+
+
+@pytest.mark.parametrize("trouble", [None, "other labels", "no command is taken"])
+def test_our_own_commands_say_what_gigaams_steps_say(
+    chunks, tmp_path, monkeypatch, trouble
+):
+    """The whole path of a card (ADR 0023). A search that does not prove itself is not
+    recorded: PyTorch's steps are."""
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
+    monkeypatch.setattr(Walk, "record", lambda walk, memory: None)
+    model = tiny.asr()
+    model.encoder.half()
+
+    def heard_by(recognizer: Recognizer) -> tuple[Any, ...]:
+        return (
+            recognizer.exact(recognizer.hear(chunks)),
+            recognizer.drafts(recognizer.hear(chunks, shared=True)),
+            recognizer.alone(chunks),
+        )
+
+    with autocast(model.encoder):
+        expected = heard_by(Recognizer(model, NOISE))
+    card = Processor(tmp_path)
+    sends: dict[str | None, Send] = {
+        None: card,
+        "other labels": spoiled(card, "say", 10),
+        "no command is taken": refusing,
+    }
+    search = partial(CardWalk, weights=weights(model.heads["e2e"]), send=sends[trouble])
+    ours = Recognizer(model, NOISE, Encoder(model, card), search)
+    with CudaArithmetic(casts=False):
+        size = ours.hear([Chunk(tiny.speech(30.0), "ru")]).frames.shape[1]
+        ours.record(ours.batches, [len(chunks)], len(chunks) * size)
+        ours.record(ours.singles, [SINGLES], SINGLES * size)
+        found = heard_by(ours)
+
+    assert expected[0] is not None
+    assert found == expected
+    recorded = {type(walk) for walk in (*ours.batches, *ours.singles)}
+    assert recorded == {CardWalk if trouble is None else Walk}
 
 
 async def test_the_card_gives_its_memory_at_the_start(model, monkeypatch):

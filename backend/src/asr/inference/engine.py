@@ -32,7 +32,10 @@ from torch.nn.functional import pad
 from asr.inference.audio import SAMPLE_RATE
 from asr.inference.convolution import CpuEncoder
 from asr.inference.decoding import Hypothesis, Walk, greedy, project
+from asr.inference.encoder import Encoder, card_encoder
+from asr.inference.kernels import open_card
 from asr.inference.loader import SERVICE_HEAD, ModelInfo, load_asr, load_vad
+from asr.inference.search import CardWalk, proved, weights
 from asr.inference.transcript import Said, Word
 from asr.settings import Settings
 
@@ -99,8 +102,11 @@ class Recognizer:
     model: Any
     # How far another shape of the batch may move the lead of one label over another.
     noise: float
-    # The encoder with a convolution of our own (ADR 0024). None: PyTorch's.
-    encoder: CpuEncoder | None = None
+    # The encoder and the search in commands of our own (ADR 0023), or the encoder with
+    # a convolution of our own (ADR 0024). None: they go by the steps of gigaam and
+    # PyTorch.
+    encoder: Encoder | CpuEncoder | None = None
+    walk: Callable[[Any, int, int, Tensor], CardWalk] | None = None
     # The searches a card has recorded, from small to large: for the thread of the
     # batches and for that of the pieces alone. On a CPU there are none.
     batches: list[Walk] = field(default_factory=list)
@@ -119,7 +125,13 @@ class Recognizer:
         room = weight.new_zeros(frames, len(weight))
         memory = torch.cuda.graph_pool_handle()
         for count in rows:
-            walk = Walk(self._head, self._max_symbols, count, room)
+            size = self._head, self._max_symbols, count, room
+            walk = Walk(*size)
+            if self.walk is not None:
+                ours = self.walk(*size)
+                if proved(ours, walk, memory, HEAD_NOISE):
+                    walks.append(ours)
+                    continue
             walk.record(memory)
             walks.append(walk)
 
@@ -216,8 +228,9 @@ class Recognizer:
         """What gives the output of gigaam's own encoder for this batch."""
         if isinstance(self.encoder, CpuEncoder):
             return lambda: cast(Tensor, self.model.forward(*batch)[0])
-        # It waits in the server's memory, as the card's is for the next batch: pinned,
-        # as non_blocking takes it, and a millisecond of the card's.
+        # Ours has the same bits. It waits in the server's memory, as the card's is for
+        # the next batch: pinned, as non_blocking takes it, and a millisecond of the
+        # card's.
         return partial(encoded.to("cpu", non_blocking=True).to, self.device)
 
     def _gather(
@@ -379,10 +392,19 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
         load_asr, folder, device=device, fp16_encoder=fp16
     )
     vad = await asyncio.to_thread(load_vad, folder, device=device)
+    card = await asyncio.to_thread(open_card, torch.device(device))
+    ours: Encoder | CpuEncoder | None = None
+    walk = None
     # PyTorch gives this function no types.
     together = torch.backends.mkldnn.is_available()  # type: ignore[no-untyped-call]
-    ours = CpuEncoder(model) if device == "cpu" and not together else None
-    recognizer = Recognizer(model, settings.batching.rounding_noise, ours)
+    if device == "cpu" and not together:
+        ours = CpuEncoder(model)
+    if card is not None:
+        if fp16:
+            ours = await asyncio.to_thread(card_encoder, model, card)
+        shared = await asyncio.to_thread(weights, model.heads[SERVICE_HEAD])
+        walk = partial(CardWalk, weights=shared, send=card)
+    recognizer = Recognizer(model, settings.batching.rounding_noise, ours, walk)
     with _threads(recognizer.device) as threads:
         engine = TorchEngine(recognizer, *threads)
         if device == "cpu":
@@ -395,7 +417,8 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
         batch = [_silence(PIECE_SECONDS)] * largest
         await engine.record(batch, settings.batching.max_batch_items)
         await engine.warm_up(batch)
-        name = "torch-fp16" if fp16 else "torch-fp32"
+        steps = "torch" if ours is None else "kernels"
+        name = f"{steps}-fp16" if fp16 else f"{steps}-fp32"
         yield OpenedModel(name, engine, vad, info)
 
 

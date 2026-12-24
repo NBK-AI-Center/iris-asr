@@ -155,8 +155,16 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
   The GPU records these steps when the service starts and repeats them with one command (CUDA Graphs), so the CPU
   does not send each of them again.
-- **Encoder and search as a conveyor.** The encoder is a few large GPU commands, the search thousands of small
-  ones. Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
+- **One command between two matrix products.** PyTorch sends the GPU a command for almost every addition and
+  multiplication, and each reads the whole batch from memory and writes it back. Here one command of our own does
+  everything between two matrix products, so about a third of the commands are left. The products themselves,
+  attention and the convolutions stay PyTorch's. Our commands round after every step, as PyTorch's do, so the bits
+  stay the same. The service builds them for its GPU when it starts and proves them there on noise: the encoder's
+  output bit for bit, the search label for label. If they differ, or the GPU does not take the commands, the base
+  model's own steps run, slower and with the same transcripts. The log line `model ready` names what runs:
+  `kernels-fp16` or `torch-fp16`.
+- **Encoder and search as a conveyor.** The encoder is large GPU commands, the search thousands of small ones.
+  Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
   the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
 - **Only what is served is computed.** The model has two output heads; the service runs only `e2e`, the one it
   answers with.
@@ -183,7 +191,8 @@ asr-compare base.jsonl iris.jsonl --exact --truth set.jsonl --by language
 A manifest names one recording per line: `{"path": "a.wav", "language": "kk", "text": "the true transcript"}`.
 `asr-compare` prints the share of identical transcripts and the word error rate of both runs by group. It exits
 with 1 if any transcript differs or the error rate grew in any group. The tests check the same in miniature: the
-batched search and its word times, the audio decoder and the cut, each against the base model's own.
+GPU commands (built for the CPU), the batched search and its word times, the audio decoder and the cut, each
+against the base model's own.
 
 Computing close calls again costs time, and we pay it on purpose. On the 2,263 short recordings of up to 30 s,
 278 pieces (12 %) were computed again, and 2 of them changed. Without that second pass the GPU's work takes 8.0 s
@@ -438,9 +447,9 @@ uv run ruff format --check && uv run ruff check && uv run mypy && uv run lint-im
 uv run pytest
 ```
 
-The tests need ffmpeg, but no GPU, network or Docker: they run a tiny model of the same architecture with random
-weights. `uvx pre-commit install` in your clone turns on gitleaks, which stops a commit that holds a key, a token
-or a password.
+The tests need ffmpeg and a C++ compiler, but no GPU, network or Docker: they run a tiny model of the same
+architecture with random weights, and the GPU commands built for the CPU. `uvx pre-commit install` in your clone
+turns on gitleaks, which stops a commit that holds a key, a token or a password.
 
 GitHub runs these checks on each push to main, each pull request and each Monday. It also checks that
 `backend/openapi.json` matches the code and that no package in `backend/uv.lock` has a known vulnerability.
@@ -486,6 +495,7 @@ records, in short:
 | ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
 | ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
 | ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
+| ADR 0023 | Between the matrix products the GPU runs commands of our own that give the same bits. They prove it at every start, or the base model's steps run |
 | ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
 
 ## Model and data

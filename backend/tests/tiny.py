@@ -36,7 +36,7 @@ def head(classes: int) -> dict[str, Any]:
     }
 
 
-def config() -> dict[str, Any]:
+def config(*, layers: str = "1,1,1", film_every: int = 1) -> dict[str, Any]:
     """The gigaam config of the tiny model, as config.json keeps it under "cfg"."""
     return {
         "model_name": "rnnt",
@@ -64,7 +64,7 @@ def config() -> dict[str, Any]:
             "feedforward_multiple": "2,2,2",
             "frontend_channels": "4,8,16",
             "in_channels": 64,
-            "num_encoder_layers": "1,1,1",
+            "num_encoder_layers": layers,
             "num_heads": "2,2,2",
             "query_head_dim": "16,16,16",
             "value_head_dim": "16,16,16",
@@ -84,7 +84,7 @@ def config() -> dict[str, Any]:
             "embedding_dim": 8,
             "film": {
                 "enabled": True,
-                "every_n": 1,
+                "every_n": film_every,
                 "layers": None,
                 "placement": "every_n",
             },
@@ -143,8 +143,8 @@ def randomize(module: torch.nn.Module, seed: int, std: float) -> None:
             parameter.copy_(torch.randn(parameter.shape, generator=generator) * std)
 
 
-def asr(*, seed: int = 0) -> Any:
-    model = gigaam.GigaAMDualASR(OmegaConf.create(config()))
+def asr(*, seed: int = 0, **options: Any) -> Any:
+    model = gigaam.GigaAMDualASR(OmegaConf.create(config(**options)))
     # Zero FiLM layers would make the language change nothing: all weights random.
     randomize(model, seed, 0.3)
     return gigaam._finalize_model(model, False, torch.device("cpu"))

@@ -17,9 +17,10 @@ ALLOWED = [
     r"rpc/[a-z_]+/(rpc|service|codes)\.py",
     r"clients/[a-z_]+/(client|schemas)\.py",
     # The model and the tools around it: ADR 0003, 0012 (decoding), 0013 (intake),
-    # 0020 (latency), 0024 (convolution).
-    r"inference/(audio|batching|convolution|decoding|engine|intake)\.py",
-    r"inference/(loader|segmentation|transcript)\.py",
+    # 0020 (latency), 0023 (encoder, kernels, search), 0024 (convolution).
+    r"inference/(audio|batching|convolution|decoding|encoder|engine|intake)\.py",
+    r"inference/(kernels|loader|search|segmentation|transcript)\.py",
+    r"inference/kernels\.cu",
     r"cli/(transcribe|compare|latency|manifest)\.py",
     r"(models|repositories|settings|utils)/[a-z_]+\.py",
     r"migrations/(env\.py|script\.py\.mako)",

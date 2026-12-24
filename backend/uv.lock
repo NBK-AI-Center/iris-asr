@@ -68,6 +68,7 @@ name = "asr"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cuda-bindings", marker = "sys_platform == 'linux'" },
     { name = "fastapi" },
     { name = "gigaam" },
     { name = "httpx" },
@@ -104,6 +105,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cuda-bindings", marker = "sys_platform == 'linux'" },
     { name = "fastapi" },
     { name = "gigaam", git = "https://github.com/salute-developers/GigaAM.git?rev=323ca6982c2238f9a7dd728e769dce09e1bcb908" },
     { name = "httpx" },
