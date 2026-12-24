@@ -41,10 +41,11 @@ from asr.settings import Settings
 
 # The longest piece the model takes; a longer record is cut (intake.py).
 PIECE_SECONDS = LONGFORM_THRESHOLD // SAMPLE_RATE
-# The heads run in fp32, but cuDNN may give their LSTM a 10-bit mantissa (TF32) in one
-# shape of a batch and not in another. On real speech that moves a close lead by at
-# most 0.0018. Below this lead gigaam's own search decides.
-HEAD_NOISE = 2e-3
+# Below this lead of one label over another gigaam's own search decides. The heads run
+# in fp32, but on a card cuDNN gives their LSTM a 10-bit mantissa (TF32) when two to
+# five pieces go at once, as they do in that search. On the H200 this moved a lead by up
+# to 0.0058, a close one by 0.003 (ADR 0026).
+HEAD_NOISE = {"cuda": 6e-3, "cpu": 2e-3}
 # Pieces computed alone in one call: the encoder runs for each, the search once for all.
 SINGLES = 8
 
@@ -78,21 +79,37 @@ class Draft:
 
 
 @dataclass(frozen=True, slots=True)
+class Own:
+    """One of gigaam's own batches as its own search takes it. It holds nothing on the
+    card but the lengths."""
+
+    # Gives the output of gigaam's own encoder.
+    encoded: Callable[[], Tensor]
+    lengths: Tensor
+    # The samples of each piece: over its frames they give how long a frame lasts.
+    samples: list[int]
+    # Whether the words of each piece are timed.
+    words: list[bool]
+
+
+@dataclass(frozen=True, slots=True)
 class Heard:
     """A batch after the encoder: what the search reads. The card may still be at it."""
 
     # (pieces, frames, width): the encoder's output as the joint takes it.
     frames: Tensor
     lengths: Tensor
-    # The samples of each piece: over its frames they give how long a frame lasts.
     samples: list[int]
-    # Whether the words of each piece are timed.
     words: list[bool]
-    # Gives the output of gigaam's own encoder, which only its own search reads. None:
-    # that search never comes.
-    encoded: Callable[[], Tensor] | None = None
+    # The same for gigaam's own search. None: that search never comes.
+    own: Own | None = None
     # The card's mark that all of this is computed: the search is on another stream.
     ready: torch.cuda.Event | None = None
+
+    def for_gigaam(self) -> Own:
+        if self.own is None:
+            raise ValueError("a shared batch is not one of gigaam's")
+        return self.own
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +146,7 @@ class Recognizer:
             walk = Walk(*size)
             if self.walk is not None:
                 ours = self.walk(*size)
-                if proved(ours, walk, memory, HEAD_NOISE):
+                if proved(ours, walk, memory, self._head_noise):
                     walks.append(ours)
                     continue
             walk.record(memory)
@@ -155,11 +172,13 @@ class Recognizer:
             padded = min(samples) < waves.shape[1]
             encoded, lengths = self.encoder(*batch, padded=padded)
         frames = project(self._head, encoded)
-        own = None if shared else self._own(batch, encoded)
+        words = [chunk.words for chunk in chunks]
+        own = None
+        if not shared:
+            own = Own(self._encoded(batch, encoded), lengths, samples, words)
         ready = None
         if self.device.type == "cuda":
             ready = torch.cuda.current_stream(self.device).record_event()
-        words = [chunk.words for chunk in chunks]
         return Heard(frames, lengths, samples, words, own, ready)
 
     @torch.inference_mode()
@@ -172,30 +191,25 @@ class Recognizer:
         ]
 
     @torch.inference_mode()
-    def exact(self, heard: Heard) -> list[Said] | None:
-        """What one of gigaam's own batches says. None if a choice is so close that
-        only gigaam's own search may make it: gigaam() does."""
-        found = self._search(heard, HEAD_NOISE, self.batches)
-        if not all(hypothesis.sure for hypothesis in found):
-            return None
-        return self._said(heard, found)
+    def exact(self, heard: Heard) -> list[Said] | Own:
+        """What one of gigaam's own batches says, or the batch for gigaam(): a choice is
+        so close that only its own search may make it."""
+        found = self._search(heard, self._head_noise, self.batches)
+        if all(hypothesis.sure for hypothesis in found):
+            return self._said(heard, found)
+        return heard.for_gigaam()
 
     @torch.inference_mode()
-    def gigaam(self, heard: Heard) -> list[Said]:
+    def gigaam(self, own: Own) -> list[Said]:
         """gigaam's own search on what the encoder gave for one of its batches."""
-        if heard.encoded is None:
-            raise ValueError("a shared batch is not one of gigaam's")
         GIGAAM_SEARCHES.inc()
         decoded = self.model._decode(
-            heard.encoded(),
-            heard.lengths,
-            heard.samples,
-            word_timestamps=any(heard.words),
+            own.encoded(), own.lengths, own.samples, word_timestamps=any(own.words)
         )
         return [
             Said(text, _words(words) if timed else ())
             for timed, (text, words) in zip(
-                heard.words, decoded[SERVICE_HEAD], strict=True
+                own.words, decoded[SERVICE_HEAD], strict=True
             )
         ]
 
@@ -216,22 +230,23 @@ class Recognizer:
             [chunk.samples.size for chunk in chunks],
             [chunk.words for chunk in chunks],
         )
-        found = self._search(together, HEAD_NOISE, self.singles)
+        found = self._search(together, self._head_noise, self.singles)
         return [
-            said if hypothesis.sure else self.gigaam(piece)[0]
+            said if hypothesis.sure else self.gigaam(piece.for_gigaam())[0]
             for piece, said, hypothesis in zip(
                 heard, self._said(together, found), found, strict=True
             )
         ]
 
-    def _own(self, batch: tuple[Any, ...], encoded: Tensor) -> Callable[[], Tensor]:
+    def _encoded(self, batch: tuple[Any, ...], encoded: Tensor) -> Callable[[], Tensor]:
         """What gives the output of gigaam's own encoder for this batch."""
         if isinstance(self.encoder, CpuEncoder):
             return lambda: cast(Tensor, self.model.forward(*batch)[0])
         # Ours has the same bits. It waits in the server's memory, as the card's is for
         # the next batch: pinned, as non_blocking takes it, and a millisecond of the
-        # card's.
-        return partial(encoded.to("cpu", non_blocking=True).to, self.device)
+        # card's. It comes back in the numbers of the head, so once.
+        waiting, numbers = encoded.to("cpu", non_blocking=True), self._head.joint.enc
+        return partial(waiting.to, self.device, numbers.weight.dtype)
 
     def _gather(
         self, chunks: Sequence[Chunk], *, whole_seconds: bool
@@ -274,6 +289,10 @@ class Recognizer:
         return self.model.heads[SERVICE_HEAD]
 
     @property
+    def _head_noise(self) -> float:
+        return HEAD_NOISE[self.device.type]
+
+    @property
     def _max_symbols(self) -> int:
         symbols: int = self.model.decodings[SERVICE_HEAD].max_symbols
         return symbols
@@ -311,8 +330,11 @@ class Engine(Protocol):
     async def shared(self, chunks: list[Chunk]) -> list[Draft]:
         """One batch of pieces of any requests."""
 
-    async def exact(self, chunks: list[Chunk]) -> list[Said]:
-        """One batch of gigaam's own."""
+    async def exact(self, chunks: list[Chunk]) -> list[Said] | Own:
+        """One batch of gigaam's own. Its texts, or what settle() needs to find them."""
+
+    async def settle(self, own: Own) -> list[Said]:
+        """The texts of a batch with a choice too close for exact()."""
 
     async def alone(self, chunks: list[Chunk]) -> list[Said]:
         """Each piece as a batch of its own."""
@@ -324,9 +346,9 @@ class TorchEngine:
 
     The encoder hears batches one by one, and the search finds their labels meanwhile.
     A piece alone is a thousand small steps, and the CPU sends them slower than the card
-    computes: such pieces have a thread of their own. The search and the pieces alone
-    send to streams that go first, so their small commands fit between those of a large
-    batch instead of waiting behind it.
+    computes: such pieces have a thread of their own, and gigaam's own search is on it.
+    The search and the pieces alone send to streams that go first, so their small
+    commands fit between those of a large batch instead of waiting behind it.
     """
 
     recognizer: Recognizer
@@ -339,14 +361,12 @@ class TorchEngine:
         heard = await _on(self.encoder, hear, chunks)
         return await _on(self.search, self.recognizer.drafts, heard)
 
-    async def exact(self, chunks: list[Chunk]) -> list[Said]:
+    async def exact(self, chunks: list[Chunk]) -> list[Said] | Own:
         heard = await _on(self.encoder, self.recognizer.hear, chunks)
-        said = await _on(self.search, self.recognizer.exact, heard)
-        if said is None:
-            # On the encoder's thread, between two batches: the encoder's output comes
-            # back to the card while no other batch needs its memory.
-            said = await _on(self.encoder, self.recognizer.gigaam, heard)
-        return said
+        return await _on(self.search, self.recognizer.exact, heard)
+
+    async def settle(self, own: Own) -> list[Said]:
+        return await _on(self.singles, self.recognizer.gigaam, own)
 
     async def alone(self, chunks: list[Chunk]) -> list[Said]:
         return await _on(self.singles, self.recognizer.alone, chunks)
@@ -367,9 +387,11 @@ class TorchEngine:
         await _on(self.singles, singles, SINGLES * size)
 
     async def warm_up(self, largest: list[Chunk]) -> None:
-        """Two of the largest batches at once, then a piece alone: the card gives its
-        memory now, not at the first request."""
-        await asyncio.gather(self.exact(largest), self.exact(largest))
+        """Two of the largest batches at once beside gigaam's own search, then a piece
+        alone: the card gives its memory now, not at the first request."""
+        heard = await _on(self.encoder, self.recognizer.hear, largest)
+        batches = self.exact(largest), self.exact(largest)
+        await asyncio.gather(*batches, self.settle(heard.for_gigaam()))
         await self.alone(largest[:1])
 
 

@@ -35,7 +35,7 @@ def said(model: Any) -> list[list[Said]]:
     """What the model says in a few pieces of sound: the texts and the words' times."""
     recognizer = Recognizer(model, noise=0)
     found = [
-        recognizer.gigaam(recognizer.hear(batch))
+        recognizer.gigaam(recognizer.hear(batch).for_gigaam())
         for batch in (
             [Chunk(tiny.speech(0.7, seed=0), "ru"), Chunk(tiny.speech(3.2), "kk")],
             [Chunk(tiny.speech(29.0, seed=3), "ru-kk")],

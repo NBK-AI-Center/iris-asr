@@ -149,8 +149,9 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
 - **The same transcripts in any batch.** On a GPU, fp16 rounds the last bit differently in batches of different
   shapes, and a close choice between two labels can turn over. The batched search measures how far each choice
   led. A piece with a choice inside the rounding noise is computed again alone, exactly as the base model
-  computes it. Long recordings run the base model's own batches, and where a choice is close there, its own
-  search decides. A rare tie can still slip past the check: we estimate one short recording in 80,000 to 200,000.
+  computes it, and no new shared batch starts while such a piece waits. Long recordings run the base model's own
+  batches, and where a choice is close there, its own search decides, beside the batches that follow. A rare tie
+  can still slip past the check: we estimate one short recording in 80,000 to 200,000.
 - **The search of a whole batch runs on the GPU.** The base model's search moves each piece through Python lists.
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
   The GPU records these steps when the service starts and repeats them with one command (CUDA Graphs), so the CPU
@@ -438,7 +439,7 @@ Prometheus metrics on port 9464:
 |---|---|
 | `asr_audio_seconds_total` | Seconds of audio transcribed |
 | `asr_queue_seconds` | Seconds of audio whose text is not written yet |
-| `asr_batch_duration_seconds` | Time of one call of the model, by `kind`: shared, exact or alone |
+| `asr_batch_duration_seconds` | Time of one call of the model, by `kind`: `shared`, `exact`, `alone` or `gigaam`, the base model's own search |
 | `asr_batch_items` | Pieces in one call of the model, by `kind` |
 | `asr_batch_failures_total` | Calls of the model that failed, by `kind` |
 | `asr_checked_pieces_total` | Pieces computed again: rounding could have changed their text |
@@ -509,6 +510,7 @@ records, in short:
 | ADR 0023 | Between the matrix products the GPU runs commands of our own that give the same bits. They prove it at every start, or the base model's steps run |
 | ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
 | ADR 0025 | On a Ray cluster a replica is the whole service on one GPU, with its own queue and batches |
+| ADR 0026 | Close calls do not delay other requests: the base model's own search runs beside the next batches, and no shared batch starts while a doubtful piece waits |
 
 ## Model and data
 

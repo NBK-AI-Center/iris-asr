@@ -6,8 +6,10 @@ with the shared ones and with each other. A new record's first batch goes before
 others' next ones: its reader has no text yet.
 
 A piece whose text rounding could have changed is computed once more, alone (ADR 0012).
-So are the pieces of a batch that failed: one bad piece does not fail the others. Nobody
-is refused: room() holds the next record back while enough audio waits (ADR 0013).
+So are the pieces of a batch that failed: one bad piece does not fail the others. While
+one of them waits, no new shared batch starts. In a batch of gigaam's own a close choice
+waits for gigaam's own search, and the next batches go on (ADR 0026). Nobody is refused:
+room() holds the next record back while enough audio waits (ADR 0013).
 
 A CPU takes gigaam's batch by parts, to give the first texts sooner, and computes it
 whole if rounding could have changed any of them (ADR 0024).
@@ -16,7 +18,7 @@ whole if rounding could have changed any of them (ADR 0024).
 import asyncio
 import math
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import batched
 
@@ -25,7 +27,7 @@ import structlog
 from prometheus_client import Counter, Gauge, Histogram
 
 from asr.inference.audio import SAMPLE_RATE
-from asr.inference.engine import SINGLES, Chunk, Engine
+from asr.inference.engine import SINGLES, Chunk, Engine, Own
 from asr.inference.transcript import Said
 from asr.settings import Batching
 
@@ -41,7 +43,7 @@ QUEUE_SECONDS = Gauge(
 )
 BATCH_DURATION = Histogram(
     "asr_batch_duration_seconds",
-    "Time of one call of the model: shared, exact or alone.",
+    "Time of one call of the model: shared, exact, alone or gigaam's own search.",
     ["kind"],
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
@@ -139,8 +141,11 @@ class MicroBatcher:
         # Long records that wait for a batch, in turn.
         self._long: deque[LongRecord] = deque()
         self._alone: asyncio.Queue[_Piece] = asyncio.Queue()
+        # Batches with a choice too close for our search. Few: each holds the output of
+        # the encoder.
+        self._close = asyncio.Queue[tuple[list[_Piece], Own]](IN_FLIGHT)
         # Zero from the start: Prometheus sees a rise only in a series it saw before.
-        for kind in ("shared", "exact", "alone"):
+        for kind in ("shared", "exact", "alone", "gigaam"):
             BATCH_FAILURES.labels(kind)
 
     @property
@@ -188,6 +193,7 @@ class MicroBatcher:
             async with asyncio.TaskGroup() as lanes:
                 lanes.create_task(self._run_batches(), name="asr-batches")
                 lanes.create_task(self._run_singles(), name="asr-singles")
+                lanes.create_task(self._run_close(), name="asr-close")
         except* Exception as errors:
             # Whatever stopped a lane, no text comes any more.
             self.lost = True
@@ -228,7 +234,7 @@ class MicroBatcher:
             while True:
                 await self._work.wait()
                 self._work.clear()
-                while self._short or self._long:
+                while self._may_share or self._long:
                     for take in (self._short_call, self._long_call):
                         # A batch is chosen once it can go: what comes meanwhile joins.
                         await turns.acquire()
@@ -239,8 +245,14 @@ class MicroBatcher:
                             task = calls.create_task(call)
                             task.add_done_callback(lambda _: turns.release())
 
+    @property
+    def _may_share(self) -> bool:
+        """Short pieces wait, and no doubtful one. A shared batch brings more of those,
+        faster than they are checked beside it: the last would wait for seconds."""
+        return bool(self._short) and self._alone.empty()
+
     def _short_call(self) -> Coroutine[None, None, None] | None:
-        pieces = self._next_short()
+        pieces = self._next_short() if self._may_share else []
         if len(pieces) > 1:
             return self._share(pieces)
         # Nobody to share with: as transcribe() computes it.
@@ -295,7 +307,7 @@ class MicroBatcher:
     async def _drafts(self, pieces: list[_Piece]) -> list[_Piece]:
         """Computes pieces together and writes the texts that are sure. Returns the
         pieces that still need one."""
-        drafts = await self._call("shared", self.engine.shared, pieces)
+        drafts = await self._call("shared", self.engine.shared(_heard(pieces)), pieces)
         if drafts is None:
             return pieces
         doubtful = []
@@ -312,7 +324,25 @@ class MicroBatcher:
         without some of its pieces it would be another batch."""
         if all(piece.said.done() for piece in pieces):
             return
-        said = await self._call("exact", self.engine.exact, pieces)
+        said = await self._call("exact", self.engine.exact(_heard(pieces)), pieces)
+        if isinstance(said, Own):
+            await self._close.put((pieces, said))
+        else:
+            self._written(pieces, said)
+
+    async def _run_close(self) -> None:
+        """Beside the next batches, not instead of them."""
+        while True:
+            await self._next_close()
+
+    async def _next_close(self) -> None:
+        """gigaam's own search of a batch where a choice was too close for ours."""
+        pieces, own = await self._close.get()
+        said = await self._call("gigaam", self.engine.settle(own), pieces)
+        self._written(pieces, said)
+
+    def _written(self, pieces: list[_Piece], said: list[Said] | None) -> None:
+        """What a batch of gigaam's own says; its pieces go alone if it failed."""
         if said is None:
             self._repeat(pieces)
             return
@@ -324,25 +354,32 @@ class MicroBatcher:
             self._alone.put_nowait(piece)
 
     async def _run_singles(self) -> None:
-        """Pieces computed alone: doubtful ones, and those of a batch that failed."""
+        # A call of its own each time: here no sound waits for the next piece.
         while True:
-            pieces = [await self._alone.get()]
-            while len(pieces) < SINGLES and not self._alone.empty():
-                pieces.append(self._alone.get_nowait())
-            needed = [piece for piece in pieces if not piece.said.done()]
-            if not needed:
-                continue
-            said = await self._call("alone", self.engine.alone, needed)
-            if said is None:
-                await self._one_by_one(needed)
-                continue
-            for piece, item in zip(needed, said, strict=True):
-                _write(piece, item)
+            await self._next_singles()
+
+    async def _next_singles(self) -> None:
+        """Pieces computed alone: doubtful ones, and those of a batch that failed."""
+        pieces = [await self._alone.get()]
+        while len(pieces) < SINGLES and not self._alone.empty():
+            pieces.append(self._alone.get_nowait())
+        # The shared batches may have waited for this.
+        self._work.set()
+        needed = [piece for piece in pieces if not piece.said.done()]
+        if not needed:
+            return
+        said = await self._call("alone", self.engine.alone(_heard(needed)), needed)
+        if said is None:
+            await self._one_by_one(needed)
+            return
+        for piece, item in zip(needed, said, strict=True):
+            _write(piece, item)
 
     async def _one_by_one(self, pieces: list[_Piece]) -> None:
         """One of the pieces fails, or the card is lost: silence tells which."""
         for piece in pieces:
-            said = await self._call("alone", self.engine.alone, [piece])
+            alone = self.engine.alone([piece.chunk])
+            said = await self._call("alone", alone, [piece])
             if said is not None:
                 _write(piece, said[0])
                 continue
@@ -351,17 +388,14 @@ class MicroBatcher:
             _fail(piece, PieceFailed())
 
     async def _call[T](
-        self,
-        kind: str,
-        call: Callable[[list[Chunk]], Awaitable[list[T]]],
-        pieces: list[_Piece],
-    ) -> list[T] | None:
+        self, kind: str, call: Awaitable[T], pieces: list[_Piece]
+    ) -> T | None:
         """The model's answer, or None if it failed. A call that hangs ends serve()."""
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
             async with asyncio.timeout(self.batching.batch_timeout):
-                answer = await call([piece.chunk for piece in pieces])
+                answer = await call
         except TimeoutError as error:
             raise ModelLost from error
         except Exception as error:
@@ -372,6 +406,10 @@ class MicroBatcher:
         BATCH_DURATION.labels(kind).observe(loop.time() - started)
         BATCH_ITEMS.labels(kind).observe(len(pieces))
         return answer
+
+
+def _heard(pieces: list[_Piece]) -> list[Chunk]:
+    return [piece.chunk for piece in pieces]
 
 
 def _write(piece: _Piece, said: Said) -> None:

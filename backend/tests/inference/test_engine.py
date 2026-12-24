@@ -23,6 +23,7 @@ from asr.inference.encoder import Encoder
 from asr.inference.engine import (
     SINGLES,
     Chunk,
+    Own,
     Recognizer,
     TorchEngine,
     open_model,
@@ -108,7 +109,7 @@ def test_a_batch_of_gigaams_own_gets_its_texts_and_words(recognizer, chunks, gig
     heard = recognizer.hear(chunks)
 
     assert recognizer.exact(heard) == gigaams
-    assert recognizer.gigaam(heard) == gigaams
+    assert recognizer.gigaam(heard.for_gigaam()) == gigaams
 
 
 def test_the_encoder_never_waits_for_what_the_card_computes(chunks):
@@ -137,7 +138,7 @@ def test_a_shared_batch_is_never_left_to_gigaams_own_search(model, chunks):
     recognizer = Recognizer(model, NOISE)
 
     with pytest.raises(ValueError, match="not one of gigaam's"):
-        recognizer.gigaam(recognizer.hear(chunks, shared=True))
+        recognizer.hear(chunks, shared=True).for_gigaam()
 
 
 def test_words_are_timed_only_where_they_are_asked_for(model, chunks, gigaams):
@@ -154,7 +155,7 @@ def test_words_are_timed_only_where_they_are_asked_for(model, chunks, gigaams):
     for pieces, said in ((asked, expected), (plain, texts)):
         assert recognizer.alone(pieces) == said
         assert recognizer.exact(recognizer.hear(pieces)) == said
-        assert recognizer.gigaam(recognizer.hear(pieces)) == said
+        assert recognizer.gigaam(recognizer.hear(pieces).for_gigaam()) == said
         drafts = recognizer.drafts(recognizer.hear(pieces, shared=True))
         assert [draft.said for draft in drafts] == said
 
@@ -216,14 +217,17 @@ async def test_a_close_choice_is_left_to_gigaams_own_steps(
 
     heard = tiny.listen(model, monkeypatch)
     monkeypatch.setattr(model, "_decode", seen)
-    monkeypatch.setattr(engine, "HEAD_NOISE", noise)
+    monkeypatch.setattr(engine, "HEAD_NOISE", {"cpu": noise})
     before = REGISTRY.get_sample_value("asr_gigaam_searches_total") or 0.0
 
     with threads(recognizer) as torch_engine:
-        texts = [
-            await torch_engine.exact(chunks[:3]),
-            await torch_engine.exact(chunks[3:]),
-        ]
+        texts = []
+        for batch in (chunks[:3], chunks[3:]):
+            found = await torch_engine.exact(batch)
+            assert isinstance(found, Own) == bool(searches)
+            if isinstance(found, Own):
+                found = await torch_engine.settle(found)
+            texts.append(found)
         alone = await torch_engine.alone(chunks[:1])
 
     assert texts == [gigaams[:3], gigaams[3:]]
@@ -318,20 +322,23 @@ def test_our_own_commands_say_what_gigaams_steps_say(
         ours.record(ours.singles, [SINGLES], SINGLES * size)
         found = heard_by(ours)
 
-    assert expected[0] is not None
+    assert not isinstance(expected[0], Own)
     assert found == expected
     recorded = {type(walk) for walk in (*ours.batches, *ours.singles)}
     assert recorded == {CardWalk if trouble is None else Walk}
 
 
 async def test_the_card_gives_its_memory_at_the_start(model, monkeypatch):
-    """The largest batches and a piece alone run before the first request."""
+    """The largest batches, gigaam's own search beside them and a piece alone run before
+    the first request."""
     sizes = sizes_heard(monkeypatch)
+    before = REGISTRY.get_sample_value("asr_gigaam_searches_total") or 0.0
 
     with threads(Recognizer(model, NOISE)) as torch_engine:
         await torch_engine.warm_up([Chunk(tiny.speech(1.0), "ru")] * 3)
 
-    assert sizes == [3, 3, 1]
+    assert sizes == [3, 3, 3, 1]
+    assert REGISTRY.get_sample_value("asr_gigaam_searches_total") == before + 1
 
 
 @pytest.mark.parametrize("onednn", [True, False])
