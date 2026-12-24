@@ -106,6 +106,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # A crash writes no core file, here or in ffmpeg: it would put uploads and their
     # texts on a disk.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Each connection is an open file, an idle one of the gateway too, and a container
+    # may start with 1,024 of the many it is allowed. A Mac allows no "all of them".
+    _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if most != resource.RLIM_INFINITY:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
     async with AsyncExitStack() as stack:
         # trust_env=False: proxies from the environment never see internal calls.
         verifier = None

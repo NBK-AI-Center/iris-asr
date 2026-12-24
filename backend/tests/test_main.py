@@ -93,6 +93,17 @@ async def test_a_crash_of_the_service_writes_no_core_file():
         assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 
 
+async def test_the_service_takes_all_the_open_files_it_is_allowed(monkeypatch):
+    """A container may start with 1,024 of them, and an idle connection is one."""
+    taken: dict[int, tuple[int, int]] = {}
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1_024, 524_288))
+    monkeypatch.setattr(resource, "setrlimit", taken.__setitem__)
+    app = app_for()
+
+    async with app.router.lifespan_context(app):
+        assert taken[resource.RLIMIT_NOFILE] == (524_288, 524_288)
+
+
 async def test_docs_and_contract_are_not_served():
     app = app_for()
     async with httpx.AsyncClient(
