@@ -1,0 +1,190 @@
+# The service on Kubernetes by the KubeRay operator: pods with GPUs come and go with the
+# load (ADR 0025). An example: it fits the schema of KubeRay 1.8.0 and has not run on a
+# cluster yet. Copy it and fill in every line marked "yours". It takes from the namespace
+# "iris-asr" a Secret "asr" with ASR_API_KEY and a PersistentVolumeClaim "asr-models"
+# with the model's folder, iris-asr-0.8b.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: asr-ray
+  namespace: iris-asr
+data:
+  ASR_MODEL_PATH: /models/iris-asr-0.8b
+  # yours: dev, test or prod, and the OpenTelemetry collector.
+  DEPLOYMENT_ENVIRONMENT: dev
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability.svc:4317
+  # Requests go to a replica through HAProxy. Ray's other proxy is Python and puts large
+  # answers into shared memory, from where they may reach a disk.
+  RAY_SERVE_ENABLE_HA_PROXY: "1"
+  # The log of the service goes to the output of the pod. What Ray still writes to files
+  # lies in memory: two files of 20 MB each, not six of 512.
+  RAY_LOG_TO_STDERR: "1"
+  RAY_ROTATION_MAX_BYTES: "20000000"
+  RAY_ROTATION_BACKUP_COUNT: "1"
+---
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: iris-asr
+  namespace: iris-asr
+spec:
+  # An update starts new pods beside the old ones: it needs as many free GPUs.
+  upgradeStrategy: {type: NewCluster}
+  excludeHeadPodFromServeSvc: true
+  # As in serve.yaml: tests/test_cluster.py compares the two.
+  serveConfigV2: |
+    proxy_location: EveryNode
+    http_options:
+      host: 0.0.0.0
+      port: 8000
+      # As in the image's command: longer than the gateway keeps an idle connection.
+      keep_alive_timeout_s: 130
+    logging_config:
+      encoding: JSON
+      # The service writes a line for each request itself.
+      enable_access_log: false
+    applications:
+      - name: iris-asr
+        route_prefix: /
+        # A cluster without GPUs: asr.cluster:cpu_app (ADR 0024).
+        import_path: asr.cluster:app
+        deployments:
+          - name: asr
+            autoscaling_config:
+              # Each replica holds a GPU, busy or not. Two: one answers while the other
+              # loads a new version or has lost its GPU.
+              min_replicas: 2
+              max_replicas: 4
+              # Half of what a replica takes: requests at once here, and the audio that waits
+              # by the policy of the service.
+              target_ongoing_requests: 250
+              policy: {policy_function: "asr.cluster:replicas_needed"}
+              # A start takes 1 to 5 minutes: short bursts are not worth it.
+              upscale_delay_s: 30
+              downscale_delay_s: 600
+  rayClusterConfig:
+    rayVersion: "2.61.0"
+    # Whoever reaches Ray's ports runs code beside the audio of the clients. They ask for
+    # a token, and only what is listed here reaches them.
+    authOptions: {mode: token}
+    networkPolicy:
+      mode: DenyAll
+      head:
+        ingressRules:
+          # yours: the namespace of the operator. It hands serveConfigV2 over.
+          - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kuberay-operator}}}]
+            ports: [{protocol: TCP, port: 8265}]
+        egressRules:
+          # 169.254.0.0/16: a DNS cache on the node.
+          - &names
+            to:
+              - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+              - ipBlock: {cidr: 169.254.0.0/16}
+            ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+          # yours: the Kubernetes API, where the autoscaler asks for pods.
+          - to: [{ipBlock: {cidr: 192.0.2.1/32}}]
+            ports: [{protocol: TCP, port: 6443}]
+      worker:
+        ingressRules:
+          # yours: the namespaces of the gateway and of the collector, which reads metrics.
+          - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: litellm}}}]
+            ports: [{protocol: TCP, port: 8000}]
+          - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: observability}}}]
+            ports: [{protocol: TCP, port: 9464}]
+        egressRules:
+          - *names
+          # yours: the same collector. Traces go there.
+          - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: observability}}}]
+            ports: [{protocol: TCP, port: 4317}]
+    # A pod with a GPU starts when a replica finds no room, and leaves when idle.
+    enableInTreeAutoscaling: true
+    headGroupSpec:
+      # No replica runs on the head. A client's audio comes there only while no replica
+      # answers at all: it waits in the memory of the head.
+      rayStartParams: {num-cpus: "0", disable-usage-stats: "true"}
+      template:
+        spec:
+          enableServiceLinks: false
+          securityContext: &user
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: ray-head
+              # yours: the image built with --build-arg EXTRAS="--extra ray", by its digest.
+              image: &image registry.example.com/iris-asr-ray@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              envFrom: [{configMapRef: {name: asr-ray}}]
+              resources:
+                requests: {cpu: "1", memory: 4Gi}
+                limits: {memory: 4Gi}
+              securityContext: &closed
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts: &folders
+                - {name: tmp, mountPath: /tmp}
+                # Beside its autoscaler the operator would put a folder on a disk here, and
+                # Ray moves there the audio that finds no room in shared memory.
+                - {name: session, mountPath: /tmp/ray}
+          volumes:
+            - &tmp
+              name: tmp
+              emptyDir: {medium: Memory, sizeLimit: 1Gi}
+            - name: session
+              emptyDir: {medium: Memory, sizeLimit: 1Gi}
+    # The operator adds this container to the head, without a securityContext of its own:
+    # the namespace would refuse such a pod. The head reads its log.
+    autoscalerOptions:
+      envFrom: [{configMapRef: {name: asr-ray}}]
+      securityContext: *closed
+      volumeMounts: *folders
+    workerGroupSpecs:
+      - groupName: gpus
+        # One pod, one GPU, one replica: the numbers of autoscaling_config above.
+        replicas: 2
+        minReplicas: 2
+        maxReplicas: 4
+        rayStartParams: {object-store-memory: "200000000"}
+        template:
+          spec:
+            enableServiceLinks: false
+            automountServiceAccountToken: false
+            # A replica may finish its requests for 35 s before Ray stops it.
+            terminationGracePeriodSeconds: 60
+            securityContext: *user
+            tolerations:
+              - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+            containers:
+              - name: ray-worker
+                image: *image
+                envFrom:
+                  - configMapRef: {name: asr-ray}
+                  # ASR_API_KEY.
+                  - secretRef: {name: asr}
+                ports:
+                  - {name: serve, containerPort: 8000}
+                  - {name: metrics, containerPort: 9464}
+                resources:
+                  requests: {cpu: "5", memory: 9Gi}
+                  limits: {memory: 25Gi, nvidia.com/gpu: 1}
+                # No client comes before a replica answers: the proxy says it is healthy
+                # while the model still loads. It has 10 minutes.
+                startupProbe:
+                  httpGet: {path: /health/ready, port: serve}
+                  periodSeconds: 1
+                  failureThreshold: 600
+                # KubeRay's own check calls wget, which the image does not have.
+                readinessProbe:
+                  httpGet: {path: /-/healthz, port: serve}
+                  periodSeconds: 5
+                  timeoutSeconds: 3
+                securityContext: *closed
+                volumeMounts:
+                  - {name: models, mountPath: /models, readOnly: true}
+                  - {name: tmp, mountPath: /tmp}
+            volumes:
+              - name: models
+                persistentVolumeClaim: {claimName: asr-models, readOnly: true}
+              - *tmp

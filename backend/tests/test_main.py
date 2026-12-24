@@ -1,10 +1,13 @@
 """The assembled app: a fresh contract, closed docs, a rule on every route, engine."""
 
+import json
 import resource
 
 import httpx
+import yaml
 from starlette.formparsers import MultiPartParser
 
+from asr import main
 from asr.api import observability
 from asr.api.problems import contract
 from asr.main import build_app, create_app, openapi_json
@@ -100,6 +103,51 @@ async def test_docs_and_contract_are_not_served():
 
     assert docs.status_code == 404
     assert document.status_code == 404
+
+
+def test_a_machine_without_a_card_is_named_not_guessed(monkeypatch):
+    """The service never moves to the CPU by itself."""
+    built: list[Settings] = []
+    monkeypatch.setattr(main, "create_app", built.append)
+
+    main.create_cpu_app()
+
+    assert [settings.model.device for settings in built] == ["cpu"]
+    assert Settings().model.device == "cuda"
+
+
+def command_of_the_image() -> list[str]:
+    lines = (ROOT / "Dockerfile").read_text().splitlines()
+    command: list[str] = json.loads(lines[-1].removeprefix("CMD "))
+    return command
+
+
+def test_the_service_never_closes_an_idle_connection_before_the_gateway():
+    """LiteLLM sends the next request on a connection it keeps: closed at that moment,
+    the request is lost. Its longest default is 120 s."""
+    image = command_of_the_image()
+    ray = yaml.safe_load((ROOT.parent / "deploy" / "ray" / "serve.yaml").read_text())
+
+    seconds = int(image[image.index("--timeout-keep-alive") + 1])
+
+    assert seconds > 120
+    assert ray["http_options"]["keep_alive_timeout_s"] == seconds
+
+
+def test_the_stand_without_a_card_starts_as_the_image_does():
+    """compose.cpu.yaml repeats the command of the image with another application and
+    with more time to stop: a long record takes a CPU minutes."""
+    image = command_of_the_image()
+    stand = (ROOT.parent / "deploy" / "compose.cpu.yaml").read_text()
+    # The tag is Compose's own: it drops what compose.yaml says.
+    service = yaml.safe_load(stand.replace("!reset", ""))["services"]["asr"]
+
+    assert image[1] == "asr.main:create_app"
+    assert image[-2:] == ["--timeout-graceful-shutdown", "20"]
+    ours = [image[0], "asr.main:create_cpu_app", *image[2:-1], "600"]
+    assert service["command"] == ours
+    # Docker waits for uvicorn.
+    assert service["stop_grace_period"] == "610s"
 
 
 async def test_the_service_opens_the_model_of_its_folder(model_dir, identity):

@@ -149,14 +149,23 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
 - **The same transcripts in any batch.** On a GPU, fp16 rounds the last bit differently in batches of different
   shapes, and a close choice between two labels can turn over. The batched search measures how far each choice
   led. A piece with a choice inside the rounding noise is computed again alone, exactly as the base model
-  computes it. Long recordings run the base model's own batches, and where a choice is close there, its own
-  search decides. A rare tie can still slip past the check: we estimate one short recording in 80,000 to 200,000.
+  computes it, and no new shared batch starts while such a piece waits. Long recordings run the base model's own
+  batches, and where a choice is close there, its own search decides, beside the batches that follow. A rare tie
+  can still slip past the check: we estimate one short recording in 80,000 to 200,000.
 - **The search of a whole batch runs on the GPU.** The base model's search moves each piece through Python lists.
   Here all pieces of a batch move together as tensors, and the CPU looks at the GPU only once every few steps.
   The GPU records these steps when the service starts and repeats them with one command (CUDA Graphs), so the CPU
   does not send each of them again.
-- **Encoder and search as a conveyor.** The encoder is a few large GPU commands, the search thousands of small
-  ones. Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
+- **One command between two matrix products.** PyTorch sends the GPU a command for almost every addition and
+  multiplication, and each reads the whole batch from memory and writes it back. Here one command of our own does
+  everything between two matrix products, so about a third of the commands are left. The products themselves,
+  attention and the convolutions stay PyTorch's. Our commands round after every step, as PyTorch's do, so the bits
+  stay the same. The service builds them for its GPU when it starts and proves them there on noise: the encoder's
+  output bit for bit, the search label for label. If they differ, or the GPU does not take the commands, the base
+  model's own steps run, slower and with the same transcripts. The log line `model ready` names what runs:
+  `kernels-fp16` or `torch-fp16`.
+- **Encoder and search as a conveyor.** The encoder is large GPU commands, the search thousands of small ones.
+  Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
   the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
 - **Only what is served is computed.** The model has two output heads; the service runs only `e2e`, the one it
   answers with.
@@ -183,7 +192,8 @@ asr-compare base.jsonl iris.jsonl --exact --truth set.jsonl --by language
 A manifest names one recording per line: `{"path": "a.wav", "language": "kk", "text": "the true transcript"}`.
 `asr-compare` prints the share of identical transcripts and the word error rate of both runs by group. It exits
 with 1 if any transcript differs or the error rate grew in any group. The tests check the same in miniature: the
-batched search and its word times, the audio decoder and the cut, each against the base model's own.
+GPU commands (built for the CPU), the batched search and its word times, the audio decoder and the cut, each
+against the base model's own.
 
 Computing close calls again costs time, and we pay it on purpose. On the 2,263 short recordings of up to 30 s,
 278 pieces (12 %) were computed again, and 2 of them changed. Without that second pass the GPU's work takes 8.0 s
@@ -193,7 +203,8 @@ instead of 15.4 s, and 2 transcripts differ from the base model's.
 
 You need a Linux server with an NVIDIA GPU and driver 580 or newer (CUDA 13), Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
-and access to the model: accept its terms on [Hugging Face](https://huggingface.co/ddcnb/Iris-ASR-0.8B).
+and access to the model: accept its terms on [Hugging Face](https://huggingface.co/ddcnb/Iris-ASR-0.8B). For a
+computer without a GPU, see [Without a GPU](#without-a-gpu).
 
 ```sh
 git clone https://github.com/NBK-AI-Center/iris-asr.git && cd iris-asr
@@ -205,7 +216,8 @@ chmod -R a+rX models
 
 # Settings: a random key of 43 characters in ASR_API_KEY
 cp .env.example .env && chmod 600 .env
-sed -i "s|^ASR_API_KEY=.*|ASR_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')|" .env
+sed -i.bak "s|^ASR_API_KEY=.*|ASR_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')|" .env
+rm .env.bak
 
 docker compose up -d    # the published image; --build makes it here from backend/
 docker compose ps       # healthy once the model has loaded and warmed up
@@ -308,6 +320,26 @@ stops the service once it has finished the requests it has.
 The log goes to `server.log`, about 1.6 KB per request: a line of log and, with no collector set, the request's
 trace. A million requests make 1.6 GB, so for a long run use compose: it keeps at most 250 MB of log.
 
+### Without a GPU
+
+The same service runs on a CPU, much slower: a long recording takes it minutes. Plan 8 GiB of memory, 3.2 GiB of
+it for the weights. With the model and `.env` from [Quick start](#quick-start), on Linux or macOS:
+
+```sh
+docker compose -f compose.yaml -f deploy/compose.cpu.yaml up -d --build
+```
+
+`--build` makes the image here: the published 0.1.0 does not run without a GPU. The other compose commands take
+the same two `-f`. `CORES` in `.env` is the number of cores the model takes, best all physical cores of the
+computer.
+
+Without Docker, start the service as in [Without Docker](#without-docker), with `asr.main:create_cpu_app` in place
+of `asr.main:create_app` and the number of cores in `OMP_NUM_THREADS`.
+
+The service never moves to a CPU by itself: a lost GPU has to be noticed. The comparison with the base model has
+been run on the H200 only. To run it on your CPU, add `--device cpu` to both runs of
+[the comparison](#how-transcripts-stay-identical).
+
 ## API
 
 `POST /api/asr/v1/audio/transcriptions` takes OpenAI's multipart form. The full contract is
@@ -367,6 +399,7 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
 | `OTEL_EXPORTER_PROMETHEUS_HOST`, `OTEL_EXPORTER_PROMETHEUS_PORT` | Without compose: where Prometheus `/metrics` listens, `127.0.0.1:9464` by default. In the image: port 9464 on every interface of its container |
 | `MODEL_DIR` | For compose: the model folder on the server, mounted read-only |
 | `GPU` | For compose: the GPU, by its number in `nvidia-smi`. `0` by default |
+| `CORES` | For compose [without a GPU](#without-a-gpu): how many cores the model takes. `4` by default |
 | `PUBLISH`, `METRICS` | For compose: where the API and Prometheus `/metrics` listen, `127.0.0.1:8000` and `127.0.0.1:9464` by default |
 | `TAG` | For compose: the version of the image, such as `0.1.0` |
 
@@ -382,6 +415,15 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
   more than the length limit.
 - **On Kubernetes,** set `enableServiceLinks: false` in the pod: a Service named `asr` would add `ASR_PORT` and
   the like to the environment, and the service does not start on a variable it does not know.
+- **On a Ray cluster,** where several models share the GPUs, the service is a Ray Serve application,
+  `asr.cluster:app`: a replica is the whole service on one GPU, and Ray adds replicas by the requests and by the
+  audio that waits. [deploy/ray/](deploy/ray/) holds the config for `serve deploy` and an example for Kubernetes with
+  KubeRay. Build the image with `--build-arg EXTRAS="--extra ray"`: it then also holds HAProxy (GPL 2.0), which comes
+  with Ray Serve. Whoever reaches Ray's own ports runs code on the cluster, so keep them closed and set
+  `RAY_AUTH_MODE=token`. So far it has run without GPUs, on the small model of the tests, and not on a cluster with
+  GPUs.
+- **Behind a gateway.** The image keeps an idle connection for 130 s, longer than LiteLLM does. A connection the
+  service closes first may lose the request that was just sent on it.
 - **Observable.** JSON logs with personal data masked, Prometheus metrics `asr_*` on port 9464, OpenTelemetry
   traces.
 - **Image.** Two stages, base images pinned by digest, no weights inside: the model folder is mounted read-only
@@ -397,7 +439,7 @@ Prometheus metrics on port 9464:
 |---|---|
 | `asr_audio_seconds_total` | Seconds of audio transcribed |
 | `asr_queue_seconds` | Seconds of audio whose text is not written yet |
-| `asr_batch_duration_seconds` | Time of one call of the model, by `kind`: shared, exact or alone |
+| `asr_batch_duration_seconds` | Time of one call of the model, by `kind`: `shared`, `exact`, `alone` or `gigaam`, the base model's own search |
 | `asr_batch_items` | Pieces in one call of the model, by `kind` |
 | `asr_batch_failures_total` | Calls of the model that failed, by `kind` |
 | `asr_checked_pieces_total` | Pieces computed again: rounding could have changed their text |
@@ -415,9 +457,9 @@ uv run ruff format --check && uv run ruff check && uv run mypy && uv run lint-im
 uv run pytest
 ```
 
-The tests need ffmpeg, but no GPU, network or Docker: they run a tiny model of the same architecture with random
-weights. `uvx pre-commit install` in your clone turns on gitleaks, which stops a commit that holds a key, a token
-or a password.
+The tests need ffmpeg and a C++ compiler, but no GPU, network or Docker: they run a tiny model of the same
+architecture with random weights, and the GPU commands built for the CPU. `uvx pre-commit install` in your clone
+turns on gitleaks, which stops a commit that holds a key, a token or a password.
 
 GitHub runs these checks on each push to main, each pull request and each Monday. It also checks that
 `backend/openapi.json` matches the code and that no package in `backend/uv.lock` has a known vulnerability.
@@ -431,9 +473,12 @@ backend/
   src/asr/inference/   the model without HTTP: decode, cut, batch, run, search, join
   src/asr/cli/         asr-transcribe, asr-compare and asr-latency
   src/asr/settings/    the environment and the defaults
+  src/asr/cluster.py   the service as a Ray Serve application
   tests/               mirrors src/
   Dockerfile           two stages, base images pinned by digest
 compose.yaml           one GPU server
+deploy/compose.cpu.yaml  over compose.yaml: a computer without a GPU
+deploy/ray/            a Ray cluster, on Kubernetes too
 .github/workflows/ci.yml     the checks above, on each push, pull request and Monday
 .github/workflows/image.yml  the image: built by GitHub, published from a version tag
 .github/dependabot.yml       a pull request each month that updates the pinned actions
@@ -462,6 +507,10 @@ records, in short:
 | ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
 | ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
 | ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
+| ADR 0023 | Between the matrix products the GPU runs commands of our own that give the same bits. They prove it at every start, or the base model's steps run |
+| ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
+| ADR 0025 | On a Ray cluster a replica is the whole service on one GPU, with its own queue and batches |
+| ADR 0026 | Close calls do not delay other requests: the base model's own search runs beside the next batches, and no shared batch starts while a doubtful piece waits |
 
 ## Model and data
 

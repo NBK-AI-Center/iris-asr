@@ -3,7 +3,8 @@
 #   cp .env.example .env && chmod 600 .env    # fill it in
 #   docker compose up -d                      # --build makes the image here instead
 #
-# One service per GPU. A second GPU: a copy of "asr" with its own GPU and ports.
+# One service per GPU. A second GPU: a copy of "asr" with its own GPU and ports. No
+# GPU at all: deploy/compose.cpu.yaml.
 name: iris-asr
 
 x-logging: &logging

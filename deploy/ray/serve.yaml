@@ -1,0 +1,35 @@
+# The service as a Ray Serve application (ADR 0025). One replica is one process with one
+# GPU. Start or update it on a running cluster:
+#   serve deploy deploy/ray/serve.yaml
+# The nodes run the image built with --build-arg EXTRAS="--extra ray" and have the
+# variables of the service (backend/.env.example) in their environment, never here:
+# Ray shows this file in its dashboard.
+proxy_location: EveryNode
+http_options:
+  host: 0.0.0.0
+  port: 8000
+  # As in the image's command: longer than the gateway keeps an idle connection.
+  keep_alive_timeout_s: 130
+logging_config:
+  encoding: JSON
+  # The service writes a line for each request itself.
+  enable_access_log: false
+applications:
+  - name: iris-asr
+    route_prefix: /
+    # A cluster without GPUs: asr.cluster:cpu_app (ADR 0024).
+    import_path: asr.cluster:app
+    deployments:
+      - name: asr
+        autoscaling_config:
+          # Each replica holds a GPU, busy or not. Two: one answers while the other
+          # loads a new version or has lost its GPU.
+          min_replicas: 2
+          max_replicas: 4
+          # Half of what a replica takes: requests at once here, and the audio that waits
+          # by the policy of the service.
+          target_ongoing_requests: 250
+          policy: {policy_function: "asr.cluster:replicas_needed"}
+          # A start takes 1 to 5 minutes: short bursts are not worth it.
+          upscale_delay_s: 30
+          downscale_delay_s: 600

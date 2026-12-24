@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from asr.settings import Environment, Limits, Model
+from asr.settings import ON_CPU, Environment, Limits, Model, Segmentation
 from tests.apps import FOLDER, environment
 from tests.identity import ISSUER, JWKS_URL
 
@@ -134,6 +134,12 @@ def test_the_stand_name_is_a_plain_word(monkeypatch):
 
     with pytest.raises(ValidationError, match="DEPLOYMENT_ENVIRONMENT"):
         environment()
+
+
+def test_without_a_card_gigaams_own_batches_go_by_parts():
+    """Smaller batches of our own would change the texts (ADR 0024)."""
+    assert ON_CPU.segmentation == Segmentation()
+    assert 0 < (ON_CPU.batching.long_items or 0) < ON_CPU.segmentation.fr_batch_size
 
 
 def test_a_wrong_number_stops_the_start():

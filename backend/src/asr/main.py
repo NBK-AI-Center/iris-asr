@@ -1,6 +1,7 @@
 """Build the application: settings, limits, error handlers, routes, the model.
 
 Run:      uvicorn asr.main:create_app --factory
+No card:  uvicorn asr.main:create_cpu_app --factory
 Contract: python -m asr.main > openapi.json
 
 One process per GPU. lifespan loads the model and warms it up before uvicorn opens
@@ -30,7 +31,7 @@ from asr.api.v1.transcriptions.http import router as transcriptions_router
 from asr.api.v1.transcriptions.service import Transcriber
 from asr.inference.engine import OpenedModel, open_model
 from asr.inference.intake import running
-from asr.settings import Environment, Settings
+from asr.settings import ON_CPU, Environment, Settings
 
 log = structlog.stdlib.get_logger("asr")
 
@@ -73,6 +74,7 @@ def create_app(
     app.state.environment = environment
     app.state.opener = open_model
     collector = environment.otlp_endpoint
+    port, ports = environment.metrics_port, settings.telemetry.metrics_ports
     # Added last, so its middleware runs first: limit refusals get a request id too.
     setup_observability(
         app,
@@ -81,11 +83,17 @@ def create_app(
         environment=environment.deployment_environment,
         otlp_endpoint=str(collector) if collector else None,
         sample_ratio=settings.telemetry.trace_sample_ratio,
-        metrics=(environment.metrics_host, environment.metrics_port)
+        metrics=(environment.metrics_host, range(port, port + ports))
         if settings.telemetry.serve_metrics
         else None,
     )
     return app
+
+
+def create_cpu_app() -> FastAPI:
+    """The same service on a machine without a card (ADR 0024). Never chosen by itself:
+    a service that lost its card would only get slow, and nobody would know why."""
+    return create_app(ON_CPU)
 
 
 @asynccontextmanager

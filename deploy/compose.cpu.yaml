@@ -1,0 +1,23 @@
+# compose.yaml on a computer without a GPU: slower, the same transcripts (ADR 0024).
+#
+#   docker compose -f compose.yaml -f deploy/compose.cpu.yaml up -d --build
+services:
+  asr:
+    # The command of the image with another application.
+    command:
+      - uvicorn
+      - asr.main:create_cpu_app
+      - --factory
+      - --proxy-headers
+      - --no-access-log
+      - --no-server-header
+      - --timeout-keep-alive
+      - "130"
+      # A long recording takes a CPU minutes: what has begun is finished.
+      - --timeout-graceful-shutdown
+      - "600"
+    environment:
+      # The image gives the model four cores: beside a GPU that is enough.
+      OMP_NUM_THREADS: ${CORES:-4}
+    deploy: !reset null
+    stop_grace_period: 610s

@@ -5,15 +5,18 @@ import threading
 from collections.abc import AsyncIterator, Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import httpx
+import torch
 from fastapi import FastAPI
 from pydantic import SecretStr
 
 from asr.api.auth import Gate
-from asr.inference.engine import Chunk, Draft, OpenedModel
+from asr.inference.engine import Chunk, Draft, OpenedModel, Own
 from asr.inference.loader import ModelInfo
 from asr.inference.transcript import Said, Word
 from asr.main import create_app
@@ -51,22 +54,37 @@ def environment(folder: Path = FOLDER, **changes: Any) -> Environment:
     return Environment(**(values | changes))
 
 
+@dataclass(frozen=True, slots=True)
+class Close(Own):
+    """A batch the fake engine leaves to gigaam's own search."""
+
+    chunks: list[Chunk]
+
+    @classmethod
+    def of(cls, chunks: list[Chunk]) -> Close:
+        sizes = [chunk.samples.size for chunk in chunks]
+        words = [chunk.words for chunk in chunks]
+        return cls(partial(torch.empty, 0), torch.tensor(sizes), sizes, words, chunks)
+
+
 class FakeEngine:
     """Texts that say which piece they belong to: its language and its length. Each
     text is one word, said from 0.25 s to 0.5 s of its piece, if its words are timed.
 
-    doubts: lengths whose text is not sure in a shared batch. holds: kinds of calls
-    that wait until the test sets go. bad: lengths the model fails on; None: on all.
+    doubts: lengths whose text is not sure in a shared batch. close: lengths that leave
+    gigaam's own batch to gigaam's own search. holds: kinds of calls that wait until the
+    test sets go. bad: lengths the model fails on; None: on all.
     """
 
     def __init__(
         self,
         *,
         doubts: Collection[float] = (),
+        close: Collection[float] = (),
         holds: Collection[str] = (),
         bad: Collection[float] | None = (),
     ) -> None:
-        self.doubts, self.holds, self.bad = doubts, holds, bad
+        self.doubts, self.close, self.holds, self.bad = doubts, close, holds, bad
         self.calls: list[tuple[str, list[float]]] = []
         # Whether each piece the model got had its words timed.
         self.timed: list[bool] = []
@@ -83,8 +101,15 @@ class FakeEngine:
             for chunk, item in zip(chunks, said, strict=True)
         ]
 
-    async def exact(self, chunks: list[Chunk]) -> list[Said]:
-        return await self._call("exact", chunks)
+    async def exact(self, chunks: list[Chunk]) -> list[Said] | Own:
+        said = await self._call("exact", chunks)
+        if any(chunk.seconds in self.close for chunk in chunks):
+            return Close.of(chunks)
+        return said
+
+    async def settle(self, own: Own) -> list[Said]:
+        assert isinstance(own, Close)
+        return await self._call("gigaam", own.chunks)
 
     async def alone(self, chunks: list[Chunk]) -> list[Said]:
         return await self._call("alone", chunks)

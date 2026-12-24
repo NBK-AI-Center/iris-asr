@@ -10,11 +10,13 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /
     && rm -rf /var/lib/apt/lists/*
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
+# --build-arg EXTRAS="--extra ray": the image for a Ray cluster (ADR 0025).
+ARG EXTRAS=""
 # Dependencies first: this layer is rebuilt only when the lock file changes.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project $EXTRAS
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable $EXTRAS
 
 FROM python:3.14.11-slim-trixie@sha256:4f5e968fa5626f4e8cd05b669f930d985d25643c98017d71e4a013f42c5debe0
 # ffmpeg decodes every format but plain WAV (inference/audio.py). From Debian trixie.
@@ -50,4 +52,6 @@ EXPOSE 8000 9464
 # the image: ASR_MODEL_PATH names a read-only volume (README, "Image").
 # Behind the gateway the deployment sets FORWARDED_ALLOW_IPS to the gateway's subnet:
 # uvicorn takes the client's address from X-Forwarded-For only from there. Never "*".
-CMD ["uvicorn", "asr.main:create_app", "--factory", "--proxy-headers", "--no-access-log", "--no-server-header", "--timeout-graceful-shutdown", "20"]
+# --timeout-keep-alive: LiteLLM keeps an idle connection for 15 s, before 1.107 for 120 s.
+# If the service closed it first (uvicorn: 5 s), a request sent on it would be lost.
+CMD ["uvicorn", "asr.main:create_app", "--factory", "--proxy-headers", "--no-access-log", "--no-server-header", "--timeout-keep-alive", "130", "--timeout-graceful-shutdown", "20"]

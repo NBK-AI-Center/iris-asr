@@ -6,6 +6,9 @@ description = "Iris speech recognition: GigaAM with batched, exact inference"
 requires-python = ">=3.14"
 # No version bounds: uv.lock pins every version. A bound needs a reason in a comment.
 dependencies = [
+    # The card's driver and compiler for our own commands: ADR 0023. PyTorch for Linux
+    # brings it, and the compiler (nvidia-cuda-nvrtc), itself.
+    "cuda-bindings; sys_platform == 'linux'",
     "fastapi",
     # The model code. Pinned to one commit in [tool.uv.sources]: ADR 0004.
     "gigaam",
@@ -33,6 +36,10 @@ dependencies = [
     "uvicorn",
 ]
 
+[project.optional-dependencies]
+# A replica of a Ray Serve cluster (cluster.py): ADR 0025. The usual image has none of it.
+ray = ["ray[serve]"]
+
 [project.scripts]
 asr-transcribe = "asr.cli.transcribe:main"
 asr-compare = "asr.cli.compare:main"
@@ -47,6 +54,8 @@ dev = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-randomly",
+    # The tests of cluster.py build its application with Ray itself.
+    "ray[serve]",
     "ruff",
 ]
 
@@ -133,7 +142,16 @@ disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
 # Libraries without type information: their values are Any where they enter.
-module = ["gigaam", "gigaam.*", "hydra.*", "omegaconf.*", "soundfile", "torchaudio.*"]
+module = [
+    "cuda.*",
+    "gigaam",
+    "gigaam.*",
+    "hydra.*",
+    "omegaconf.*",
+    "soundfile",
+    "torchaudio.*",
+    "yaml",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -144,9 +162,11 @@ addopts = ["--strict-markers", "--strict-config", "-ra", "--cov=src/asr"]
 xfail_strict = true
 # A warning is an error. The two below come from httpx's test transport: it never closes
 # an upload it left half-read when the app answered first, a form or a stream of chunks,
-# and when its loop closes under it the warning falls on whatever test runs then.
+# and when its loop closes under it the warning falls on whatever test runs then. Ray's
+# own code warns when it is imported.
 filterwarnings = [
     "error",
+    "ignore:::ray\\..*",
     "ignore:coroutine method 'aclose' of '(MultipartStream|AsyncIteratorByteStream).__aiter__' was never awaited:RuntimeWarning",
     "ignore:Exception ignored while finalizing async generator <async_generator object (MultipartStream|AsyncIteratorByteStream).__aiter__:pytest.PytestUnraisableExceptionWarning",
 ]
@@ -175,6 +195,8 @@ type = "layers"
 containers = ["asr"]
 # inference and cli: ADR 0003.
 layers = [
+    # The application of main.py on a Ray cluster: ADR 0025.
+    "cluster",
     "main | cli",
     "api",
     "inference",
