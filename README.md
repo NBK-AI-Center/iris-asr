@@ -15,25 +15,44 @@ an OpenAI-compatible API.
 
 The weights are the ones on Hugging Face; only the inference around them is new. Throughout, the *base model*
 means the same weights run the standard way, by the official inference code with its defaults. On every
-recording of our test sets, Iris ASR returns the same transcript as the base model, on average 7.8 times faster
-on short recordings and 1.8 times faster on long ones.
+recording of our test sets, Iris ASR returns the same transcript as the base model, on average 14.8 times faster
+on short recordings and 3.7 times faster on long ones.
 Requests of many users share one pass of the GPU, and any piece whose text a shared batch could have changed is
 computed again the way the base model computes it.
 
 ## Results
 
 <p align="center">
-  <img src="assets/speed.svg" alt="Time to transcribe 8.1 hours of audio on one NVIDIA H200, average of three runs. Short recordings: base model 214.5 s, Iris ASR 27.5 s, 7.8 times faster. Long recordings: 38.6 s and 21.3 s, 1.8 times faster." width="100%">
+  <img src="assets/speed.svg" alt="Time to transcribe 8.1 hours of audio on one NVIDIA H200, average of three runs. Short recordings: base model 183.5 s, Iris ASR 12.4 s, 14.8 times faster. Long recordings: 38.7 s and 10.4 s, 3.7 times faster." width="100%">
 </p>
 
 ### Speed
 
 | One NVIDIA H200 | Run 1 | Run 2 | Run 3 | Average |
 |---|---|---|---|---|
-| Short recordings: 2,278 files, 8.1 h of audio | 7.98× | 8.62× | 6.84× | **7.8× faster** |
-| Long recordings: 13 files, 8.1 h of audio | 1.97× | 1.75× | 1.71× | **1.8× faster** |
+| Short recordings: 2,278 files, 8.1 h of audio | 14.6× | 15.1× | 14.8× | **14.8× faster** |
+| Long recordings: 13 files, 8.1 h of audio | 3.71× | 3.77× | 3.71× | **3.7× faster** |
 
 Each figure is the base model's time divided by Iris ASR's, on the same audio.
+
+### One recording
+
+How long one client waits while nothing else runs on the GPU:
+
+| Length of the recording | Base model | Iris ASR, the whole transcript | Iris ASR, the first text of a stream |
+|---|---|---|---|
+| 1 min | 0.13 s | 0.06 s | 0.05 s |
+| 10 min | 0.80 s | 0.33 s | 0.20 s |
+| 35 min | 2.9 s | 0.96 s | 0.21 s |
+| 1 h | 5.2 s | 1.6 s | 0.22 s |
+| 2 h | 9.1 s | 3.1 s | 0.49 s |
+
+The recordings are MP3 files, 16 kHz mono. Iris ASR answers through HTTP; the base model's time is that of its own
+call, for the 2-hour recording through HTTP too.
+
+The first text of a stream depends on the speech, not only on the length. Three recordings of 2 hours gave it after
+0.27, 0.43 and 0.49 s, and the table has the slowest. The one of 0.43 s has no pauses over 0.7 s between its
+sentences; a recording of 35 minutes of that kind gave its first text after 0.37 s.
 
 ### Quality
 
@@ -51,34 +70,39 @@ both, here against the FLEURS transcripts of the test split:
 On one NVIDIA H200, through HTTP. No request was refused, and no transcript differed from the base model's. The
 load generator ran on the same 4 CPU threads as the service.
 
+All 2,278 short recordings, sent 128 at a time to both sides through HTTP, took Iris ASR 15.9 s and
+the base model, which takes one recording after another, 190.3 s.
+
 | Load | Half of the answers within | 95 % within |
 |---|---|---|
-| Short recordings, one at a time | 0.07 s | 0.10 s |
-| Short recordings, 16 clients at once | 0.37 s | 0.72 s |
-| Short recordings, 64 clients at once | 0.66 s | 2.28 s |
-| Short recordings, 200 clients at once | 2.87 s | 8.32 s |
-| Long recordings, one at a time | 2.26 s | 3.10 s |
-| All 13 long recordings at once | 16.1 s | 18.7 s |
-| Short recordings, 16 clients at once, while all 13 long recordings run | 0.43 s | 0.90 s |
+| Short recordings, one at a time | 0.03 s | 0.04 s |
+| Short recordings, 16 clients at once | 0.15 s | 0.31 s |
+| Short recordings, 64 clients at once | 0.42 s | 0.88 s |
+| Short recordings, 128 clients at once | 0.80 s | 1.60 s |
+| Short recordings, 200 clients at once | 1.20 s | 2.80 s |
+| Long recordings, one at a time | 1.08 s | 1.52 s |
+| All 13 long recordings at once | 8.28 s | 9.47 s |
+| Short recordings, 16 clients at once, while all 13 long recordings run | 0.26 s | 0.72 s |
 
 ### GPU memory
 
 | Peak GPU memory | Base model | Iris ASR |
 |---|---|---|
-| Short recordings | 1.56 GiB | 2.11 GiB |
-| Long recordings | 2.11 GiB | 2.06 GiB |
+| Short recordings | 1.56 GiB | 2.04 GiB |
+| Long recordings | 2.11 GiB | 2.04 GiB |
 
 On short recordings Iris ASR holds more at once: one shared batch carries the audio of many requests.
 
 **Method.** The base model ran in its official inference code at
-[the commit this service pins](backend/pyproject.toml), with its own defaults: a recording of up to 30 s alone, a
-longer one cut by its voice detector and decoded 16 pieces at a time. Both ran on one H200 with the same weights
-and the same audio: the test split of [FLEURS](https://huggingface.co/datasets/google/fleurs) in Kazakh, Russian
-and English, and 13 long recordings that join its files, up to 200 in each. The language was left to the model
-(`auto`).
-Every file was read once before the runs. Then the base model and the service took turns, the order switching
-each round, so that neither a cold disk nor a slow drift of the server helped one side. Times include reading the
-files.
+[the commit this service pins](backend/pyproject.toml), with its own defaults: both of its output heads, a recording
+of up to 30 s alone, a longer one cut by its voice detector and decoded 16 pieces at a time. Iris ASR runs one head,
+the one it answers with. With that head alone the base model takes 3.9 s for the 1-hour recording, not 5.2 s.
+
+Both ran on one H200 with the same weights and the same audio: the test split of
+[FLEURS](https://huggingface.co/datasets/google/fleurs) in Kazakh, Russian and English, and 13 long recordings that
+join its files, up to 200 in each. The language was left to the model (`auto`). Every file was read once before the
+runs. Then the base model and the service took turns, the order switching each round, so that neither a cold disk nor
+a slow drift of the server helped one side. Times include reading the files.
 
 > [!NOTE]
 > All figures are from the NVIDIA H200. The numbers will differ on other GPUs. On a new kind of GPU, run the
@@ -145,7 +169,7 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
   takes the one that waited longest and as many others of about its length as fit: up to 450 seconds of audio in
   one pass. Long recordings go in the base model's own batches of 16 pieces and take turns with the shared ones,
   so a voice message never waits behind a meeting. The first batch of a new long recording goes before the next
-  ones of the others: its reader has no text yet.
+  ones of the others, at most eight in a row: its reader has no text yet.
 - **The same transcripts in any batch.** On a GPU, fp16 rounds the last bit differently in batches of different
   shapes, and a close choice between two labels can turn over. The batched search measures how far each choice
   led. A piece with a choice inside the rounding noise is computed again alone, exactly as the base model
@@ -161,9 +185,9 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
   everything between two matrix products, so about a third of the commands are left. The products themselves,
   attention and the convolutions stay PyTorch's. Our commands round after every step, as PyTorch's do, so the bits
   stay the same. The service builds them for its GPU when it starts and proves them there on noise: the encoder's
-  output bit for bit, the search label for label. If they differ, or the GPU does not take the commands, the base
-  model's own steps run, slower and with the same transcripts. The log line `model ready` names what runs:
-  `kernels-fp16` or `torch-fp16`.
+  output bit for bit, the search by its labels and by how far each one led. If they differ, or the GPU does not take
+  the commands, the base model's own steps run, slower and with the same transcripts. The log line `model ready`
+  names what runs: `kernels-fp16`, or `torch-fp16` if any of our commands did not pass.
 - **Encoder and search as a conveyor.** The encoder is large GPU commands, the search thousands of small ones.
   Each has a thread and a CUDA stream of its own, so the search of one batch runs while the encoder runs
   the next. A batch is sent while the GPU still computes the one before, so the GPU does not wait in between.
@@ -172,9 +196,12 @@ It exits with 1 if a request failed or if the stream and the plain answer gave d
 - **Nothing else stands in the GPU's way.** ffmpeg decodes into memory at a lower CPU priority, the voice
   detector has a CUDA stream of its own, and attention runs without cuDNN, so a new audio length does not wait
   while cuDNN builds a plan for it.
-- **A full queue refuses nobody.** The queue counts the audio it owes, not requests. Above four hours of owed
-  audio, a long recording waits as the compressed file it came as, and short recordings pass beside it. Only
-  above 500 requests at once does the service answer `503` with `Retry-After`, before the upload is read.
+- **A call does not wait for hours of audio.** Four long recordings are decoded at once, and two more if they are
+  quick to read: up to 10 MB, or a WAV.
+- **A full queue refuses nobody.** The queue counts the audio it owes, not requests. At four hours of owed audio
+  the decoding of long recordings pauses, the next ones wait as the compressed files they came as, and short
+  recordings pass beside them. Only above 500 requests at once does the service answer `503` with `Retry-After`,
+  before the upload is read.
 
 ### How transcripts stay identical
 
@@ -196,8 +223,8 @@ GPU commands (built for the CPU), the batched search and its word times, the aud
 against the base model's own.
 
 Computing close calls again costs time, and we pay it on purpose. On the 2,263 short recordings of up to 30 s,
-278 pieces (12 %) were computed again, and 2 of them changed. Without that second pass the GPU's work takes 8.0 s
-instead of 15.4 s, and 2 transcripts differ from the base model's.
+about 280 pieces (12 %) were computed again in each run, and 2 or 3 of them changed. Without that second pass the run
+takes 6.9 s instead of 12.4 s, and 2 or 3 transcripts differ from the base model's.
 
 ## Quick start
 
@@ -265,6 +292,10 @@ data: {"type":"transcript.text.delta","delta":"..."}
 data: {"type":"transcript.text.done","text":"...","usage":{"type":"duration","seconds":3600.0}}
 ```
 
+The first text of a long recording needs its first 16 pieces. When the speaker pauses for 0.7 s now and then, that
+is about the first five minutes of audio. Speech without such pauses, an announcer's or a synthetic one, needs up
+to 11 minutes, so a shorter recording of that kind gives its first text almost with the whole.
+
 Through LiteLLM a stream needs LiteLLM 1.110.0 or newer: older versions return all events as one string.
 
 ### Just the image
@@ -278,7 +309,7 @@ hf download ddcnb/Iris-ASR-0.8B --local-dir models/iris-asr-0.8b && chmod -R a+r
 export ASR_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 docker run -d --name iris-asr --gpus all -p 127.0.0.1:8000:8000 \
   -e ASR_API_KEY -e ASR_MODEL_PATH=/model -v "$PWD/models/iris-asr-0.8b:/model:ro" \
-  ghcr.io/nbk-ai-center/iris-asr:0.1.0
+  ghcr.io/nbk-ai-center/iris-asr:0.2.0
 # The port opens once the model has loaded and warmed up
 until curl -sf http://127.0.0.1:8000/health/ready > /dev/null; do
   [ "$(docker inspect -f '{{.State.Running}}' iris-asr)" = true ] || { docker logs --tail 20 iris-asr; break; }
@@ -305,7 +336,7 @@ export TORCH_CUDNN_SDPA_DEPRIORITIZED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segme
   OMP_NUM_THREADS=4 TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT=3000
 # Two free ports: the API and Prometheus /metrics
 export UVICORN_PORT=8000 OTEL_EXPORTER_PROMETHEUS_PORT=9464
-.venv/bin/uvicorn asr.main:create_app --factory --no-access-log > server.log 2>&1 &
+.venv/bin/uvicorn asr.main:create_app --factory --no-access-log --timeout-keep-alive 130 > server.log 2>&1 &
 server=$!
 until curl -sf "http://127.0.0.1:$UVICORN_PORT/health/ready" > /dev/null; do
   kill -0 "$server" 2> /dev/null || { tail -n 20 server.log; break; }
@@ -329,9 +360,9 @@ it for the weights. With the model and `.env` from [Quick start](#quick-start), 
 docker compose -f compose.yaml -f deploy/compose.cpu.yaml up -d --build
 ```
 
-`--build` makes the image here: the published 0.1.0 does not run without a GPU. The other compose commands take
-the same two `-f`. `CORES` in `.env` is the number of cores the model takes, best all physical cores of the
-computer.
+`--build` makes the image here, for the processor of this computer: the published one is for linux/amd64. The other
+compose commands take the same two `-f`. `CORES` in `.env` is the number of cores the model takes, best all
+physical cores of the computer.
 
 Without Docker, start the service as in [Without Docker](#without-docker), with `asr.main:create_cpu_app` in place
 of `asr.main:create_app` and the number of cores in `OMP_NUM_THREADS`.
@@ -380,8 +411,8 @@ Three fields take only one value. Any other is a 400 that names the field, so a 
 
 Errors are Problem Details (RFC 9457) with OpenAI's `error` object, so OpenAI SDKs raise them as usual. After a
 stream has started, a failure is its last event, `error`. The length of a recording is known only as it is
-decoded, so in a stream a file over 3 hours ends with `error` after its first texts. `GET /health/live` and
-`GET /health/ready` serve the orchestrator.
+decoded, so in a stream a file over 3 hours ends with `error` after its first texts. An upload that stands still
+for 30 s gets a 408. `GET /health/live` and `GET /health/ready` serve the orchestrator.
 
 ## Configuration
 
@@ -401,7 +432,7 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
 | `GPU` | For compose: the GPU, by its number in `nvidia-smi`. `0` by default |
 | `CORES` | For compose [without a GPU](#without-a-gpu): how many cores the model takes. `4` by default |
 | `PUBLISH`, `METRICS` | For compose: where the API and Prometheus `/metrics` listen, `127.0.0.1:8000` and `127.0.0.1:9464` by default |
-| `TAG` | For compose: the version of the image, such as `0.1.0` |
+| `TAG` | For compose: the version of the image, such as `0.2.0` |
 
 ## In production
 
@@ -423,13 +454,14 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
   `RAY_AUTH_MODE=token`. So far it has run without GPUs, on the small model of the tests, and not on a cluster with
   GPUs.
 - **Behind a gateway.** The image keeps an idle connection for 130 s, longer than LiteLLM does. A connection the
-  service closes first may lose the request that was just sent on it.
+  service closes first may lose the request that was just sent on it. Uvicorn's own default is 5 s, so without the
+  image start it with `--timeout-keep-alive 130`, as above.
 - **Observable.** JSON logs with personal data masked, Prometheus metrics `asr_*` on port 9464, OpenTelemetry
   traces.
 - **Image.** Two stages, base images pinned by digest, no weights inside: the model folder is mounted read-only
   and named by `ASR_MODEL_PATH`. GitHub builds it from each version tag and publishes it as
   `ghcr.io/nbk-ai-center/iris-asr`, for linux/amd64, with a signed record of the commit it came from. Check it
-  with `gh attestation verify oci://ghcr.io/nbk-ai-center/iris-asr:0.1.0 --repo NBK-AI-Center/iris-asr`.
+  with `gh attestation verify oci://ghcr.io/nbk-ai-center/iris-asr:0.2.0 --repo NBK-AI-Center/iris-asr`.
 - **Warm before traffic.** The model loads and warms up before the port opens; the health check gives it up to
   5 minutes.
 
@@ -511,6 +543,8 @@ records, in short:
 | ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
 | ADR 0025 | On a Ray cluster a replica is the whole service on one GPU, with its own queue and batches |
 | ADR 0026 | Close calls do not delay other requests: the base model's own search runs beside the next batches, and no shared batch starts while a doubtful piece waits |
+| ADR 0027 | Under load no request gets stuck: long recordings notice a lost GPU too, an upload and the first look at a file have time limits, and a call does not wait for hours of other audio |
+| ADR 0028 | Speech without long pauses is cut while it is decoded too, at the base model's own borders |
 
 ## Model and data
 
