@@ -2,7 +2,9 @@
 and no sound in excess."""
 
 import asyncio
+import gc
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -299,18 +301,38 @@ async def test_a_file_that_hides_its_first_30_s_gives_its_place_back(
         assert (await after.finished()).text
 
 
+async def test_a_refused_file_leaves_the_memory_at_once(tmp_path, monkeypatch):
+    """Not when the garbage collector comes: until then hundreds of them may."""
+    fake = held_ffmpeg(tmp_path, tiny.speech(60.0, seed=7), seconds=10.0)
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    settings = quiet_settings(audio=Audio(look_timeout=0.2))
+    file = flac(tmp_path)
+    alone = sys.getrefcount(file)
+    gc.disable()
+    try:
+        async with asyncio.timeout(10), running(opened(), settings) as intake:
+            with pytest.raises(AudioUnreadable):
+                await asyncio.create_task(intake.take(file, "kk"))
+        # The thread that read it has ended with the block, and now the loop hears it.
+        await asyncio.sleep(0.1)
+        assert sys.getrefcount(file) == alone
+    finally:
+        gc.enable()
+
+
 class Vad:
     """The tests' VAD, until its card goes: then it fails on any sound, on this record
     only, or not at all but never returns."""
 
     def __init__(self, vad: Any, loss: str) -> None:
         self._vad, self._loss = vad, loss
-        self.go = threading.Event()
+        self.called, self.go = threading.Event(), threading.Event()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._vad, name)
 
     def speech_probs(self, samples: torch.Tensor, batch_size: int) -> torch.Tensor:
+        self.called.set()
         if self._loss == "hangs":
             self.go.wait()
         if self._loss == "gone" or (self._loss == "record" and samples.any()):
@@ -338,6 +360,58 @@ async def test_the_vad_finds_out_that_the_card_is_lost(loss):
             # Whoever comes next hears it at once.
             with pytest.raises(ModelLost):
                 await intake.take(LONG, "kk")
+        finally:
+            vad.go.set()
+
+
+async def test_a_client_that_leaves_does_not_hide_a_card_that_hangs():
+    """The deadline is the step's, not the request's."""
+    settings = quiet_settings(batching=Batching(batch_timeout=0.2))
+    model = opened()
+    vad = Vad(model.vad, "hangs")
+    async with (
+        asyncio.timeout(10),
+        running(replace(model, vad=vad), settings) as intake,
+    ):
+        try:
+            queued = await intake.take(LONG, "kk")
+            await asyncio.to_thread(vad.called.wait)
+            queued.drop()
+            await asyncio.sleep(0.5)
+            assert intake.batcher.lost
+        finally:
+            vad.go.set()
+
+
+async def test_a_client_that_leaves_a_well_card_is_not_its_loss():
+    settings = quiet_settings(batching=Batching(batch_timeout=0.2))
+    async with asyncio.timeout(10), running(opened(), settings) as intake:
+        queued = await intake.take(LONG, "kk")
+        queued.drop()
+        await asyncio.sleep(0.5)
+
+        assert not intake.batcher.lost
+        assert (await (await intake.take(LONG, "kk")).finished()).text
+
+
+async def test_records_that_wait_for_a_turn_hear_of_the_loss_together():
+    """Not one after another, each after a deadline of its own."""
+    settings = quiet_settings(
+        audio=Audio(decode_workers=1), batching=Batching(batch_timeout=0.5)
+    )
+    model = opened()
+    vad = Vad(model.vad, "hangs")
+    async with (
+        asyncio.timeout(10),
+        running(replace(model, vad=vad), settings) as intake,
+    ):
+        try:
+            queued = [await intake.take(LONG, "kk") for _ in range(12)]
+            async with asyncio.timeout(1.5):
+                ends = await asyncio.gather(
+                    *(one.finished() for one in queued), return_exceptions=True
+                )
+            assert all(isinstance(end, ModelLost) for end in ends)
         finally:
             vad.go.set()
 

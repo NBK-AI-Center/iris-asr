@@ -199,15 +199,19 @@ class Intake:
         async with self.looks:
             # The first mark says that the record is long, the others are the VAD's.
             reading = self._read(source, chain([SHORT + 1], cut.marks()))
+            long = None
             try:
                 async with asyncio.timeout(self.look_timeout):
                     long = await reading.news.get() is not None
-            except TimeoutError as error:
+            except TimeoutError:
                 reading.stop()
-                raise AudioUnreadable from error
             except asyncio.CancelledError:
                 reading.stop()
                 raise
+            if long is None:
+                # Not raised above: with the timeout's error in it, it would keep the
+                # whole file in memory until the garbage collector comes.
+                raise AudioUnreadable
         if not long:
             # A copy: the decoder's array has room for the longest record.
             record = whole((await reading.samples).copy())
@@ -261,6 +265,10 @@ class Intake:
 
         async with nullcontext() if quick else self.slow_turns, self.turns:
             if reading is None:
+                # The card may be lost since: the others that wait need not find out
+                # one by one.
+                if self.batcher.lost:
+                    raise ModelLost
                 await self.batcher.room()
                 reading = self._read(source, cut.marks())
             try:
@@ -298,9 +306,14 @@ class Intake:
     async def _on_card(
         self, step: Callable[[np.ndarray], list[Piece]], samples: np.ndarray
     ) -> list[Piece]:
-        loop = asyncio.get_running_loop()
-        async with asyncio.timeout(self.batcher.batching.batch_timeout):
-            return await loop.run_in_executor(self.cutter, step, samples)
+        loop, limit = asyncio.get_running_loop(), self.batcher.batching.batch_timeout
+        call = self.cutter.submit(step, samples)
+        # Not the request's: a client that leaves would take the deadline along, and a
+        # card that hangs would stay unnoticed.
+        late = loop.call_later(limit, self.batcher.lose, TimeoutError())
+        call.add_done_callback(lambda _: loop.call_soon_threadsafe(late.cancel))
+        async with asyncio.timeout(limit):
+            return await asyncio.wrap_future(call)
 
 
 @asynccontextmanager
