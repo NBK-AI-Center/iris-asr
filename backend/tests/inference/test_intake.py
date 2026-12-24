@@ -3,6 +3,7 @@ and no sound in excess."""
 
 import asyncio
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,8 @@ import soundfile
 import torch
 
 from asr.inference import audio
-from asr.inference.audio import AudioTooLong
+from asr.inference.audio import AudioTooLong, AudioUnreadable
+from asr.inference.batching import ModelLost
 from asr.inference.engine import OpenedModel, Recognizer, TorchEngine
 from asr.inference.intake import running
 from asr.settings import Audio, Batching, Segmentation
@@ -236,6 +238,78 @@ async def test_a_client_that_leaves_while_the_first_30_s_are_read_stops_its_ffmp
                 (tmp_path / "go").touch()
 
     assert taking.cancelled()
+
+
+async def test_a_file_that_hides_its_first_30_s_gives_its_place_back(
+    tmp_path, monkeypatch
+):
+    """A few of them would keep every short record waiting."""
+    fake = held_ffmpeg(tmp_path, tiny.speech(60.0, seed=7), seconds=10.0)
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    settings = quiet_settings(audio=Audio(decode_workers=1, look_timeout=1.0))
+    async with asyncio.timeout(10), running(opened(), settings) as intake:
+        slow = asyncio.create_task(intake.take(flac(tmp_path), "kk"))
+        await asyncio.sleep(0)
+        after = await intake.take(SHORT, "kk")
+
+        with pytest.raises(AudioUnreadable):
+            await slow
+        assert (await after.finished()).text
+
+
+class Vad:
+    """The tests' VAD, until its card goes: then it fails on any sound, on this record
+    only, or not at all but never returns."""
+
+    def __init__(self, vad: Any, loss: str) -> None:
+        self._vad, self._loss = vad, loss
+        self.go = threading.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._vad, name)
+
+    def speech_probs(self, samples: torch.Tensor, batch_size: int) -> torch.Tensor:
+        if self._loss == "hangs":
+            self.go.wait()
+        if self._loss == "gone" or (self._loss == "record" and samples.any()):
+            raise RuntimeError("CUDA error: unknown error")
+        found: torch.Tensor = self._vad.speech_probs(samples, batch_size=batch_size)
+        return found
+
+
+@pytest.mark.parametrize("loss", ["gone", "hangs"])
+async def test_the_vad_finds_out_that_the_card_is_lost(loss):
+    """While only long records come, no batch is there to find it out: without this the
+    probes would call the service well for ever."""
+    settings = quiet_settings(batching=Batching(batch_timeout=0.2))
+    model = opened()
+    vad = Vad(model.vad, loss)
+    async with (
+        asyncio.timeout(10),
+        running(replace(model, vad=vad), settings) as intake,
+    ):
+        try:
+            queued = await intake.take(LONG, "kk")
+            with pytest.raises(ModelLost):
+                await queued.finished()
+            assert intake.batcher.lost
+            # Whoever comes next hears it at once.
+            with pytest.raises(ModelLost):
+                await intake.take(LONG, "kk")
+        finally:
+            vad.go.set()
+
+
+async def test_a_record_the_vad_fails_on_is_not_the_loss_of_the_card():
+    model = opened()
+    model = replace(model, vad=Vad(model.vad, "record"))
+    async with asyncio.timeout(10), running(model, quiet_settings()) as intake:
+        queued = await intake.take(LONG, "kk")
+        with pytest.raises(RuntimeError, match="CUDA"):
+            await queued.finished()
+
+        assert not intake.batcher.lost
+        assert (await (await intake.take(SHORT, "kk")).finished()).text
 
 
 async def test_the_queue_stops_with_the_block():

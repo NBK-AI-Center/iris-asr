@@ -10,7 +10,7 @@ as the file it came as and read anew; the others are decoded once (ADR 0020).
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -22,8 +22,8 @@ from typing import Any
 
 import numpy as np
 
-from asr.inference.audio import SAMPLE_RATE, Decoder, Progress
-from asr.inference.batching import LongRecord, MicroBatcher
+from asr.inference.audio import SAMPLE_RATE, AudioUnreadable, Decoder, Progress
+from asr.inference.batching import SILENCE, LongRecord, MicroBatcher, ModelLost
 from asr.inference.engine import PIECE_SECONDS, Chunk, OpenedModel, stream_of_its_own
 from asr.inference.segmentation import Cut, Piece
 from asr.inference.transcript import Record, Said, Transcript, assemble, whole
@@ -90,6 +90,8 @@ class Queued:
             item.cancel()
 
     def _ended(self, work: asyncio.Task[Record]) -> None:
+        # The work holds its frames, they hold the sound and this object.
+        self._work = None
         if work.cancelled():
             self.record.cancel()
         elif (error := work.exception()) is not None:
@@ -165,8 +167,10 @@ class Intake:
     # The VAD runs here, one record at a time, on a stream of the card of its own: it
     # does not wait for the encoder's batches, nor they for it.
     cutter: Executor
-    # Files whose first 30 s are read at once: no long record holds a place here.
+    # Files whose first 30 s are read at once: no long record holds a place here, nor a
+    # file that takes longer than look_timeout seconds.
     looks: asyncio.Semaphore
+    look_timeout: float
     # A long record keeps its turn until its pieces are in the queue.
     turns: asyncio.Semaphore
 
@@ -175,12 +179,18 @@ class Intake:
     ) -> Queued:
         """Decodes a file, cuts it and puts its pieces in the queue; a long record's
         come while it is decoded. words: the model times the words."""
+        if self.batcher.lost:
+            raise ModelLost
         cut = Cut(self.vad, self.segmentation)
         async with self.looks:
             # The first mark says that the record is long, the others are the VAD's.
             reading = self._read(source, chain([SHORT + 1], cut.marks()))
             try:
-                long = await reading.news.get() is not None
+                async with asyncio.timeout(self.look_timeout):
+                    long = await reading.news.get() is not None
+            except TimeoutError as error:
+                reading.stop()
+                raise AudioUnreadable from error
             except asyncio.CancelledError:
                 reading.stop()
                 raise
@@ -214,7 +224,6 @@ class Intake:
         of gigaam's batches of its pieces goes to the queue once it is full, as
         transcribe_longform() makes them: fr_batch_size pieces in a row, the last batch
         the rest."""
-        loop = asyncio.get_running_loop()
         place = LongRecord()
         pieces: list[Piece] = []
         size = self.segmentation.fr_batch_size
@@ -235,14 +244,40 @@ class Intake:
                 reading = self._read(source, cut.marks())
             try:
                 while (samples := await reading.news.get()) is not None:
-                    queue(await loop.run_in_executor(self.cutter, cut.heard, samples))
+                    queue(await self._listen(cut.heard, samples))
                 samples = await reading.samples
-                rest = await loop.run_in_executor(self.cutter, cut.end, samples)
-                queue(rest, last=True)
+                queue(await self._listen(cut.end, samples), last=True)
             finally:
                 # The client went away or a step failed: the rest is not needed.
                 reading.stop()
         return Record(samples.size / SAMPLE_RATE, pieces)
+
+    async def _listen(
+        self, step: Callable[[np.ndarray], list[Piece]], samples: np.ndarray
+    ) -> list[Piece]:
+        """A step of the VAD. While only long records come, no batch would find out that
+        the card hangs or is gone: this does (ADR 0027)."""
+        try:
+            return await self._on_card(step, samples)
+        except TimeoutError as error:
+            self.batcher.lose(error)
+            raise ModelLost from error
+        except Exception as error:
+            # This record's fault, or the card's: silence tells which.
+            silence = Cut(self.vad, self.segmentation).end, SILENCE.samples
+            try:
+                await self._on_card(*silence)
+            except Exception:  # noqa: BLE001 - whatever it is, silence should pass
+                self.batcher.lose(error)
+                raise ModelLost from error
+            raise
+
+    async def _on_card(
+        self, step: Callable[[np.ndarray], list[Piece]], samples: np.ndarray
+    ) -> list[Piece]:
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(self.batcher.batching.batch_timeout):
+            return await loop.run_in_executor(self.cutter, step, samples)
 
 
 @asynccontextmanager
@@ -267,6 +302,7 @@ async def running(model: OpenedModel, settings: Settings) -> AsyncIterator[Intak
                 files=files,
                 cutter=cutter,
                 looks=asyncio.Semaphore(workers),
+                look_timeout=settings.audio.look_timeout,
                 turns=asyncio.Semaphore(workers),
             )
         finally:

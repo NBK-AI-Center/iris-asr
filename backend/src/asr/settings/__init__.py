@@ -248,6 +248,9 @@ class Audio(BaseModel):
     # Seconds ffmpeg may spend on one file before the request fails. 3 hours of Opus
     # take 30 s of a fast core, and several times more on a busy server.
     decode_timeout: float = Field(default=300.0, gt=0, le=3_600)
+    # Of them, seconds until its first 30 s are read: 0.1 as a rule. A file made to take
+    # longer would hold a place that short records need (ADR 0027).
+    look_timeout: float = Field(default=30.0, gt=0, le=3_600)
     # Long records decoded and cut at once; each holds up to max_seconds of float32.
     # Beside them as many files are read up to 30 s: the short ones never wait for them.
     decode_workers: int = Field(default=4, ge=1, le=64)

@@ -3,7 +3,8 @@
 A shared batch takes the short record that waits longest and others of about its length:
 a batch costs items x longest item. Long records go as gigaam's own batches, by turns
 with the shared ones and with each other. A new record's first batch goes before the
-others' next ones: its reader has no text yet.
+others' next ones: its reader has no text yet. Only so many in a row, or records that
+keep coming would hold the others for ever (ADR 0027).
 
 A piece whose text rounding could have changed is computed once more, alone (ADR 0012).
 So are the pieces of a batch that failed: one bad piece does not fail the others. While
@@ -18,8 +19,9 @@ whole if rounding could have changed any of them (ADR 0024).
 import asyncio
 import math
 from collections import deque
-from collections.abc import Awaitable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import batched
 
 import numpy as np
@@ -34,6 +36,8 @@ from asr.settings import Batching
 # Batches on their way at once: one heard, one searched. A third would only wait, and
 # hold the card's memory.
 IN_FLIGHT = 2
+# New long records that may go before one that waits for its next batch.
+NEW_IN_A_ROW = 8
 # The model hears it without fail, unless the card is lost.
 SILENCE = Chunk(np.zeros(SAMPLE_RATE, np.float32), "auto")
 
@@ -138,12 +142,15 @@ class MicroBatcher:
         self._room.set()
         self._work = asyncio.Event()
         self._short: list[_Piece] = []
-        # Long records that wait for a batch, in turn.
+        # Long records that wait for a batch, in turn, and how many new ones have gone
+        # before those since the last of their batches.
         self._long: deque[LongRecord] = deque()
+        self._passed = 0
         self._alone: asyncio.Queue[_Piece] = asyncio.Queue()
         # Batches with a choice too close for our search. Few: each holds the output of
         # the encoder.
         self._close = asyncio.Queue[tuple[list[_Piece], Own]](IN_FLIGHT)
+        self._loss = asyncio.Queue[Exception]()
         # Zero from the start: Prometheus sees a rise only in a series it saw before.
         for kind in ("shared", "exact", "alone", "gigaam"):
             BATCH_FAILURES.labels(kind)
@@ -187,6 +194,11 @@ class MicroBatcher:
             self._work.set()
         return [piece.said for piece in pieces]
 
+    def lose(self, error: Exception) -> None:
+        """The card hangs or is gone. The VAD tells it: no batch may be on its way."""
+        self.lost = True
+        self._loss.put_nowait(error)
+
     async def serve(self) -> None:
         """The loop of the process: runs until cancelled, or until the card is lost."""
         try:
@@ -194,6 +206,7 @@ class MicroBatcher:
                 lanes.create_task(self._run_batches(), name="asr-batches")
                 lanes.create_task(self._run_singles(), name="asr-singles")
                 lanes.create_task(self._run_close(), name="asr-close")
+                lanes.create_task(self._run_loss(), name="asr-loss")
         except* Exception as errors:
             # Whatever stopped a lane, no text comes any more.
             self.lost = True
@@ -281,7 +294,14 @@ class MicroBatcher:
     def _next_long(self) -> tuple[_Batch, list[_Piece]]:
         """The first batch of a new long record, or a batch of the one whose turn it
         is."""
-        record = next((item for item in self._long if item.new), self._long[0])
+        new = [record for record in self._long if record.new]
+        others = [record for record in self._long if not record.new]
+        if new and (not others or self._passed < NEW_IN_A_ROW):
+            record = new[0]
+            self._passed += bool(others)
+        else:
+            record = others[0]
+            self._passed = 0
         self._long.remove(record)
         record.new = False
         part = record.parts.popleft()
@@ -324,7 +344,8 @@ class MicroBatcher:
         without some of its pieces it would be another batch."""
         if all(piece.said.done() for piece in pieces):
             return
-        said = await self._call("exact", self.engine.exact(_heard(pieces)), pieces)
+        call = partial(self.engine.exact, _heard(pieces))
+        said = await self._whole("exact", call, pieces)
         if isinstance(said, Own):
             await self._close.put((pieces, said))
         else:
@@ -338,11 +359,14 @@ class MicroBatcher:
     async def _next_close(self) -> None:
         """gigaam's own search of a batch where a choice was too close for ours."""
         pieces, own = await self._close.get()
-        said = await self._call("gigaam", self.engine.settle(own), pieces)
-        self._written(pieces, said)
+        call = partial(self.engine.settle, own)
+        self._written(pieces, await self._whole("gigaam", call, pieces))
+
+    async def _run_loss(self) -> None:
+        raise await self._loss.get()
 
     def _written(self, pieces: list[_Piece], said: list[Said] | None) -> None:
-        """What a batch of gigaam's own says; its pieces go alone if it failed."""
+        """What a batch of gigaam's own says; its pieces go alone if it failed twice."""
         if said is None:
             self._repeat(pieces)
             return
@@ -387,6 +411,14 @@ class MicroBatcher:
                 await self.engine.alone([SILENCE])
             _fail(piece, PieceFailed())
 
+    async def _whole[T](
+        self, kind: str, call: Callable[[], Awaitable[T]], pieces: list[_Piece]
+    ) -> T | None:
+        """A batch of gigaam's own, once more if it failed: apart its pieces may round
+        to other texts (ADR 0012)."""
+        answer = await self._call(kind, call(), pieces)
+        return await self._call(kind, call(), pieces) if answer is None else answer
+
     async def _call[T](
         self, kind: str, call: Awaitable[T], pieces: list[_Piece]
     ) -> T | None:
@@ -399,7 +431,7 @@ class MicroBatcher:
         except TimeoutError as error:
             raise ModelLost from error
         except Exception as error:
-            # Not the end: its pieces are computed again alone.
+            # Not the end: its pieces are computed again.
             BATCH_FAILURES.labels(kind).inc()
             log.error("batch failed", kind=kind, pieces=len(pieces), exc_info=error)
             return None
