@@ -193,7 +193,8 @@ instead of 15.4 s, and 2 transcripts differ from the base model's.
 
 You need a Linux server with an NVIDIA GPU and driver 580 or newer (CUDA 13), Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
-and access to the model: accept its terms on [Hugging Face](https://huggingface.co/ddcnb/Iris-ASR-0.8B).
+and access to the model: accept its terms on [Hugging Face](https://huggingface.co/ddcnb/Iris-ASR-0.8B). For a
+computer without a GPU, see [Without a GPU](#without-a-gpu).
 
 ```sh
 git clone https://github.com/NBK-AI-Center/iris-asr.git && cd iris-asr
@@ -205,7 +206,8 @@ chmod -R a+rX models
 
 # Settings: a random key of 43 characters in ASR_API_KEY
 cp .env.example .env && chmod 600 .env
-sed -i "s|^ASR_API_KEY=.*|ASR_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')|" .env
+sed -i.bak "s|^ASR_API_KEY=.*|ASR_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')|" .env
+rm .env.bak
 
 docker compose up -d    # the published image; --build makes it here from backend/
 docker compose ps       # healthy once the model has loaded and warmed up
@@ -308,6 +310,26 @@ stops the service once it has finished the requests it has.
 The log goes to `server.log`, about 1.6 KB per request: a line of log and, with no collector set, the request's
 trace. A million requests make 1.6 GB, so for a long run use compose: it keeps at most 250 MB of log.
 
+### Without a GPU
+
+The same service runs on a CPU, much slower: a long recording takes it minutes. Plan 8 GiB of memory, 3.2 GiB of
+it for the weights. With the model and `.env` from [Quick start](#quick-start), on Linux or macOS:
+
+```sh
+docker compose -f compose.yaml -f deploy/compose.cpu.yaml up -d --build
+```
+
+`--build` makes the image here: the published 0.1.0 does not run without a GPU. The other compose commands take
+the same two `-f`. `CORES` in `.env` is the number of cores the model takes, best all physical cores of the
+computer.
+
+Without Docker, start the service as in [Without Docker](#without-docker), with `asr.main:create_cpu_app` in place
+of `asr.main:create_app` and the number of cores in `OMP_NUM_THREADS`.
+
+The service never moves to a CPU by itself: a lost GPU has to be noticed. The comparison with the base model has
+been run on the H200 only. To run it on your CPU, add `--device cpu` to both runs of
+[the comparison](#how-transcripts-stay-identical).
+
 ## API
 
 `POST /api/asr/v1/audio/transcriptions` takes OpenAI's multipart form. The full contract is
@@ -367,6 +389,7 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
 | `OTEL_EXPORTER_PROMETHEUS_HOST`, `OTEL_EXPORTER_PROMETHEUS_PORT` | Without compose: where Prometheus `/metrics` listens, `127.0.0.1:9464` by default. In the image: port 9464 on every interface of its container |
 | `MODEL_DIR` | For compose: the model folder on the server, mounted read-only |
 | `GPU` | For compose: the GPU, by its number in `nvidia-smi`. `0` by default |
+| `CORES` | For compose [without a GPU](#without-a-gpu): how many cores the model takes. `4` by default |
 | `PUBLISH`, `METRICS` | For compose: where the API and Prometheus `/metrics` listen, `127.0.0.1:8000` and `127.0.0.1:9464` by default |
 | `TAG` | For compose: the version of the image, such as `0.1.0` |
 
@@ -434,6 +457,7 @@ backend/
   tests/               mirrors src/
   Dockerfile           two stages, base images pinned by digest
 compose.yaml           one GPU server
+deploy/compose.cpu.yaml  over compose.yaml: a computer without a GPU
 .github/workflows/ci.yml     the checks above, on each push, pull request and Monday
 .github/workflows/image.yml  the image: built by GitHub, published from a version tag
 .github/dependabot.yml       a pull request each month that updates the pinned actions
@@ -462,6 +486,7 @@ records, in short:
 | ADR 0020 | A long recording is decoded once unless it has to wait, its first batch goes before the next ones of others, and a batch is sent while the GPU computes the one before |
 | ADR 0021 | A stream takes `verbose_json` too: LiteLLM asks for it when its client names no format |
 | ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
+| ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
 
 ## Model and data
 

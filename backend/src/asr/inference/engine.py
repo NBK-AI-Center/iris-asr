@@ -30,6 +30,7 @@ from torch import Tensor
 from torch.nn.functional import pad
 
 from asr.inference.audio import SAMPLE_RATE
+from asr.inference.convolution import CpuEncoder
 from asr.inference.decoding import Hypothesis, Walk, greedy, project
 from asr.inference.loader import SERVICE_HEAD, ModelInfo, load_asr, load_vad
 from asr.inference.transcript import Said, Word
@@ -84,9 +85,9 @@ class Heard:
     samples: list[int]
     # Whether the words of each piece are timed.
     words: list[bool]
-    # The encoder's output itself, which only gigaam's own search reads. It lies in the
-    # server's memory: the card's is for the next batch. None: that search never comes.
-    encoded: Tensor | None = None
+    # Gives the output of gigaam's own encoder, which only its own search reads. None:
+    # that search never comes.
+    encoded: Callable[[], Tensor] | None = None
     # The card's mark that all of this is computed: the search is on another stream.
     ready: torch.cuda.Event | None = None
 
@@ -98,6 +99,8 @@ class Recognizer:
     model: Any
     # How far another shape of the batch may move the lead of one label over another.
     noise: float
+    # The encoder with a convolution of our own (ADR 0024). None: PyTorch's.
+    encoder: CpuEncoder | None = None
     # The searches a card has recorded, from small to large: for the thread of the
     # batches and for that of the pieces alone. On a CPU there are none.
     batches: list[Walk] = field(default_factory=list)
@@ -125,21 +128,27 @@ class Recognizer:
         """The encoder on one batch: gigaam's own, as transcribe_longform runs it, or a
         shared one. Returns once its commands are sent; the card computes them later,
         after those of the batch before."""
-        waves, lengths = self._gather(chunks, whole_seconds=shared)
-        encoded, lengths = self.model.forward(
+        # Few shapes: cuDNN plans each new one for tens of ms and keeps the plan.
+        whole = shared and self.device.type == "cuda"
+        waves, lengths = self._gather(chunks, whole_seconds=whole)
+        samples = [chunk.samples.size for chunk in chunks]
+        batch = (
             waves.to(self.device, non_blocking=True),
             lengths.to(self.device, non_blocking=True),
             [chunk.language for chunk in chunks],
         )
+        if self.encoder is None:
+            encoded, lengths = self.model.forward(*batch)
+        else:
+            padded = min(samples) < waves.shape[1]
+            encoded, lengths = self.encoder(*batch, padded=padded)
         frames = project(self._head, encoded)
-        # Into pinned memory, as non_blocking takes it: a millisecond of the card's.
-        kept = None if shared else encoded.to("cpu", non_blocking=True)
+        own = None if shared else self._own(batch, encoded)
         ready = None
         if self.device.type == "cuda":
             ready = torch.cuda.current_stream(self.device).record_event()
-        samples = [chunk.samples.size for chunk in chunks]
         words = [chunk.words for chunk in chunks]
-        return Heard(frames, lengths, samples, words, kept, ready)
+        return Heard(frames, lengths, samples, words, own, ready)
 
     @torch.inference_mode()
     def drafts(self, heard: Heard) -> list[Draft]:
@@ -166,7 +175,7 @@ class Recognizer:
             raise ValueError("a shared batch is not one of gigaam's")
         GIGAAM_SEARCHES.inc()
         decoded = self.model._decode(
-            heard.encoded.to(self.device),
+            heard.encoded(),
             heard.lengths,
             heard.samples,
             word_timestamps=any(heard.words),
@@ -203,6 +212,14 @@ class Recognizer:
             )
         ]
 
+    def _own(self, batch: tuple[Any, ...], encoded: Tensor) -> Callable[[], Tensor]:
+        """What gives the output of gigaam's own encoder for this batch."""
+        if isinstance(self.encoder, CpuEncoder):
+            return lambda: cast(Tensor, self.model.forward(*batch)[0])
+        # It waits in the server's memory, as the card's is for the next batch: pinned,
+        # as non_blocking takes it, and a millisecond of the card's.
+        return partial(encoded.to("cpu", non_blocking=True).to, self.device)
+
     def _gather(
         self, chunks: Sequence[Chunk], *, whole_seconds: bool
     ) -> tuple[Tensor, Tensor]:
@@ -216,7 +233,6 @@ class Recognizer:
         sizes = [chunk.samples.size for chunk in chunks]
         width = max(sizes)
         if whole_seconds:
-            # Few shapes: cuDNN plans each new one for tens of ms and keeps the plan.
             width += -width % SAMPLE_RATE
         waves = torch.empty(len(chunks), width, pin_memory=pinned)
         for row, chunk in zip(waves, chunks, strict=True):
@@ -337,6 +353,12 @@ class TorchEngine:
         singles = partial(ours.record, ours.singles, [SINGLES])
         await _on(self.singles, singles, SINGLES * size)
 
+    async def warm_up(self, largest: list[Chunk]) -> None:
+        """Two of the largest batches at once, then a piece alone: the card gives its
+        memory now, not at the first request."""
+        await asyncio.gather(self.exact(largest), self.exact(largest))
+        await self.alone(largest[:1])
+
 
 @dataclass(frozen=True, slots=True)
 class OpenedModel:
@@ -350,14 +372,43 @@ class OpenedModel:
 
 @asynccontextmanager
 async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedModel]:
-    """The model in this process, on the card CUDA_VISIBLE_DEVICES leaves."""
+    """The model in this process, on the card CUDA_VISIBLE_DEVICES leaves or on the
+    CPU."""
     device, fp16 = settings.model.device, settings.model.fp16_encoder
     model, info = await asyncio.to_thread(
         load_asr, folder, device=device, fp16_encoder=fp16
     )
     vad = await asyncio.to_thread(load_vad, folder, device=device)
-    recognizer = Recognizer(model, settings.batching.rounding_noise)
-    first = partial(stream_of_its_own, recognizer.device, first=True)
+    # PyTorch gives this function no types.
+    together = torch.backends.mkldnn.is_available()  # type: ignore[no-untyped-call]
+    ours = CpuEncoder(model) if device == "cpu" and not together else None
+    recognizer = Recognizer(model, settings.batching.rounding_noise, ours)
+    with _threads(recognizer.device) as threads:
+        engine = TorchEngine(recognizer, *threads)
+        if device == "cpu":
+            # The weights come from the disk now, not at the first request.
+            await engine.alone([_silence(1)])
+            yield OpenedModel("cpu-fp32", engine, vad, info)
+            return
+        pieces = int(settings.batching.max_batch_seconds // PIECE_SECONDS)
+        largest = max(pieces, settings.segmentation.fr_batch_size)
+        batch = [_silence(PIECE_SECONDS)] * largest
+        await engine.record(batch, settings.batching.max_batch_items)
+        await engine.warm_up(batch)
+        name = "torch-fp16" if fp16 else "torch-fp32"
+        yield OpenedModel(name, engine, vad, info)
+
+
+@contextmanager
+def _threads(device: torch.device) -> Iterator[tuple[Executor, Executor, Executor]]:
+    """The threads of the encoder, of the search and of the pieces alone. For a CPU they
+    are one: each step takes all its cores, and two at once would only disturb each
+    other."""
+    if device.type == "cpu":
+        with ThreadPoolExecutor(1, thread_name_prefix="asr-model") as one:
+            yield one, one, one
+        return
+    first = partial(stream_of_its_own, device, first=True)
     with (
         ThreadPoolExecutor(1, thread_name_prefix="asr-encoder") as encoder,
         ThreadPoolExecutor(
@@ -367,18 +418,11 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
             1, thread_name_prefix="asr-alone", initializer=first
         ) as singles,
     ):
-        engine = TorchEngine(recognizer, encoder, search, singles)
-        longest = Chunk(np.zeros(PIECE_SECONDS * SAMPLE_RATE, np.float32), "auto")
-        pieces = int(settings.batching.max_batch_seconds // PIECE_SECONDS)
-        largest = [longest] * max(pieces, settings.segmentation.fr_batch_size)
-        if recognizer.device.type == "cuda":
-            await engine.record(largest, settings.batching.max_batch_items)
-        # Two of the largest batches at once, then a piece alone: the memory is
-        # taken now, not at the first request.
-        await asyncio.gather(engine.exact(largest), engine.exact(largest))
-        await engine.alone([longest])
-        name = "torch-fp16" if fp16 else "torch-fp32"
-        yield OpenedModel(name, engine, vad, info)
+        yield encoder, search, singles
+
+
+def _silence(seconds: int) -> Chunk:
+    return Chunk(np.zeros(seconds * SAMPLE_RATE, np.float32), "auto")
 
 
 async def _on[A, T](executor: Executor, call: Callable[[A], T], batch: A) -> T:

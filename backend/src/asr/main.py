@@ -1,6 +1,7 @@
 """Build the application: settings, limits, error handlers, routes, the model.
 
 Run:      uvicorn asr.main:create_app --factory
+No card:  uvicorn asr.main:create_cpu_app --factory
 Contract: python -m asr.main > openapi.json
 
 One process per GPU. lifespan loads the model and warms it up before uvicorn opens
@@ -30,7 +31,7 @@ from asr.api.v1.transcriptions.http import router as transcriptions_router
 from asr.api.v1.transcriptions.service import Transcriber
 from asr.inference.engine import OpenedModel, open_model
 from asr.inference.intake import running
-from asr.settings import Environment, Settings
+from asr.settings import ON_CPU, Environment, Settings
 
 log = structlog.stdlib.get_logger("asr")
 
@@ -86,6 +87,12 @@ def create_app(
         else None,
     )
     return app
+
+
+def create_cpu_app() -> FastAPI:
+    """The same service on a machine without a card (ADR 0024). Never chosen by itself:
+    a service that lost its card would only get slow, and nobody would know why."""
+    return create_app(ON_CPU)
 
 
 @asynccontextmanager

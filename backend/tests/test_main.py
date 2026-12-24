@@ -1,10 +1,13 @@
 """The assembled app: a fresh contract, closed docs, a rule on every route, engine."""
 
+import json
 import resource
 
 import httpx
+import yaml
 from starlette.formparsers import MultiPartParser
 
+from asr import main
 from asr.api import observability
 from asr.api.problems import contract
 from asr.main import build_app, create_app, openapi_json
@@ -100,6 +103,32 @@ async def test_docs_and_contract_are_not_served():
 
     assert docs.status_code == 404
     assert document.status_code == 404
+
+
+def test_a_machine_without_a_card_is_named_not_guessed(monkeypatch):
+    """The service never moves to the CPU by itself."""
+    built: list[Settings] = []
+    monkeypatch.setattr(main, "create_app", built.append)
+
+    main.create_cpu_app()
+
+    assert [settings.model.device for settings in built] == ["cpu"]
+    assert Settings().model.device == "cuda"
+
+
+def test_the_stand_without_a_card_starts_as_the_image_does():
+    """compose.cpu.yaml repeats the command of the image with another application."""
+    lines = (ROOT / "Dockerfile").read_text().splitlines()
+    image = json.loads(lines[-1].removeprefix("CMD "))
+    stand = (ROOT.parent / "deploy" / "compose.cpu.yaml").read_text()
+    # The tag is Compose's own: it drops what compose.yaml says.
+    service = yaml.safe_load(stand.replace("!reset", ""))["services"]["asr"]
+
+    assert "asr.main:create_cpu_app" in service["command"]
+    command = [
+        part.replace("create_cpu_app", "create_app") for part in service["command"]
+    ]
+    assert command == image
 
 
 async def test_the_service_opens_the_model_of_its_folder(model_dir, identity):

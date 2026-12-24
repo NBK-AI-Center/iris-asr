@@ -51,7 +51,7 @@ from asr.inference.engine import open_model, peak_memory
 from asr.inference.intake import Intake, running
 from asr.inference.loader import SERVICE_HEAD, ModelInfo, load_asr, load_vad
 from asr.inference.transcript import Segment, Transcript
-from asr.settings import Audio, Batching, Model, Segmentation, Settings
+from asr.settings import ON_CPU, Audio, Batching, Model, Segmentation, Settings
 
 # The grid of gigaam's transcribe_longform for a VAD given as a function.
 VAD_STEP = 0.04
@@ -304,8 +304,13 @@ def _output(target: str) -> Iterator[IO[str]]:
 
 def _settings(args: argparse.Namespace) -> Settings:
     """The service's settings with what the command line changes."""
-    default = Settings()
-    batching = default.batching
+    default = ON_CPU if args.device == "cpu" else Settings()
+    # Nobody restarts a tool: a slow device, such as a CPU, is not a hung one.
+    changes = {"batch_timeout": 3_600.0}
+    if args.batch_seconds:
+        changes["max_batch_seconds"] = args.batch_seconds
+    if args.rounding_noise is not None:
+        changes["rounding_noise"] = args.rounding_noise
     return Settings(
         model=Model(
             device=args.device or default.model.device, fp16_encoder=not args.fp32
@@ -313,16 +318,7 @@ def _settings(args: argparse.Namespace) -> Settings:
         segmentation=Segmentation(
             fr_batch_size=args.batch_items or default.segmentation.fr_batch_size
         ),
-        batching=Batching(
-            max_batch_seconds=args.batch_seconds or batching.max_batch_seconds,
-            rounding_noise=(
-                batching.rounding_noise
-                if args.rounding_noise is None
-                else args.rounding_noise
-            ),
-            # Nobody restarts a tool: a slow device, such as a CPU, is not a hung one.
-            batch_timeout=3_600,
-        ),
+        batching=Batching(**(default.batching.model_dump() | changes)),
         audio=Audio(decode_workers=args.workers or default.audio.decode_workers),
     )
 

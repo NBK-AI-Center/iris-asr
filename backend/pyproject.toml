@@ -133,7 +133,15 @@ disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
 # Libraries without type information: their values are Any where they enter.
-module = ["gigaam", "gigaam.*", "hydra.*", "omegaconf.*", "soundfile", "torchaudio.*"]
+module = [
+    "gigaam",
+    "gigaam.*",
+    "hydra.*",
+    "omegaconf.*",
+    "soundfile",
+    "torchaudio.*",
+    "yaml",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

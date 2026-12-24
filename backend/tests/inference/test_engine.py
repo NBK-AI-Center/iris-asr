@@ -1,7 +1,7 @@
 """The engine: gigaam's own texts and word times, and honest doubt in batches it
 would not run."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -16,6 +16,7 @@ from prometheus_client import REGISTRY
 from torch._subclasses.fake_tensor import DataDependentOutputException, FakeTensorMode
 
 from asr.inference import decoding, engine
+from asr.inference.convolution import CpuEncoder
 from asr.inference.decoding import Walk
 from asr.inference.engine import (
     SINGLES,
@@ -26,7 +27,7 @@ from asr.inference.engine import (
     peak_memory,
 )
 from asr.inference.transcript import Said, Word
-from asr.settings import Batching, Model, Segmentation
+from asr.settings import ON_CPU, Batching, Model, Segmentation
 from tests import tiny
 from tests.apps import quiet_settings
 
@@ -85,15 +86,20 @@ def threads(recognizer: Recognizer) -> Iterator[TorchEngine]:
         yield TorchEngine(recognizer, encoder, search, singles)
 
 
+@pytest.fixture(scope="module", params=["PyTorch's convolution", "ours"])
+def recognizer(request, model) -> Recognizer:
+    """As it is on a CPU with oneDNN, and on one without it (ADR 0024)."""
+    ours = CpuEncoder(model) if request.param == "ours" else None
+    return Recognizer(model, NOISE, ours)
+
+
 def test_pieces_alone_get_the_texts_and_words_of_gigaams_transcribe(
-    model, chunks, gigaams
+    recognizer, chunks, gigaams
 ):
-    assert Recognizer(model, NOISE).alone(chunks) == gigaams
+    assert recognizer.alone(chunks) == gigaams
 
 
-def test_a_batch_of_gigaams_own_gets_its_texts_and_words(model, chunks, gigaams):
-    recognizer = Recognizer(model, NOISE)
-
+def test_a_batch_of_gigaams_own_gets_its_texts_and_words(recognizer, chunks, gigaams):
     heard = recognizer.hear(chunks)
 
     assert recognizer.exact(heard) == gigaams
@@ -157,33 +163,45 @@ def test_under_noise_the_texts_are_the_same_but_not_sure(model, chunks, gigaams)
     assert not any(draft.sure for draft in drafts)
 
 
-async def test_shared_batches_come_in_few_shapes_and_exact_ones_as_gigaam_pads(
+async def test_batches_come_to_the_model_as_gigaam_pads_them(
     model, chunks, monkeypatch
 ):
-    """cuDNN plans each new shape, so a shared batch is whole seconds wide."""
     heard = tiny.listen(model, monkeypatch)
 
     with threads(Recognizer(model, NOISE)) as torch_engine:
         await torch_engine.shared(chunks[:3])
-        await torch_engine.exact(chunks[:3])
         await torch_engine.exact(chunks[3:5])
 
-    assert [batch.waves.shape[1] / 16_000 for batch in heard] == [2.0, 1.3, 4.1]
-    for batch, pieces in zip(heard, (chunks[:3], chunks[:3], chunks[3:5]), strict=True):
+    assert [batch.waves.shape[1] / 16_000 for batch in heard] == [1.3, 4.1]
+    for batch, pieces in zip(heard, (chunks[:3], chunks[3:5]), strict=True):
         assert batch.languages == [piece.language for piece in pieces]
         assert batch.lengths == [piece.samples.size for piece in pieces]
-        for row, piece in zip(batch.waves.numpy(), pieces, strict=True):
-            # Silence after the end of a shorter piece.
-            samples, rest = np.split(row, [piece.samples.size])
-            assert np.array_equal(samples, piece.samples)
-            assert not rest.any()
+        assert_padded(batch.waves, pieces)
+
+
+def test_shared_batches_come_to_a_card_in_few_shapes(model, chunks):
+    """cuDNN plans each new shape, so there such a batch is whole seconds wide."""
+    waves, _ = Recognizer(model, NOISE)._gather(chunks[:3], whole_seconds=True)
+
+    assert waves.shape == (3, 2 * 16_000)
+    assert_padded(waves, chunks[:3])
+
+
+def assert_padded(waves: torch.Tensor, pieces: Sequence[Chunk]) -> None:
+    """Silence after the end of each piece."""
+    for row, piece in zip(waves.numpy(), pieces, strict=True):
+        samples, rest = np.split(row, [piece.samples.size])
+        assert np.array_equal(samples, piece.samples)
+        assert not rest.any()
 
 
 @pytest.mark.parametrize(("noise", "searches"), [(0.0, []), (100.0, [3, 5, 1])])
-async def test_a_close_choice_is_left_to_gigaams_own_search(
-    model, chunks, gigaams, monkeypatch, noise, searches
+async def test_a_close_choice_is_left_to_gigaams_own_steps(
+    recognizer, model, chunks, gigaams, monkeypatch, noise, searches
 ):
-    """It reads what the encoder gave: no batch is heard twice."""
+    """They read what the encoder gave, so no batch is heard twice; but a convolution
+    of our own may round otherwise, and then gigaam's encoder hears it too."""
+    twice = searches if recognizer.encoder else []
     sizes: list[int] = []
     decode = model._decode
 
@@ -196,7 +214,7 @@ async def test_a_close_choice_is_left_to_gigaams_own_search(
     monkeypatch.setattr(engine, "HEAD_NOISE", noise)
     before = REGISTRY.get_sample_value("asr_gigaam_searches_total") or 0.0
 
-    with threads(Recognizer(model, NOISE)) as torch_engine:
+    with threads(recognizer) as torch_engine:
         texts = [
             await torch_engine.exact(chunks[:3]),
             await torch_engine.exact(chunks[3:]),
@@ -206,7 +224,7 @@ async def test_a_close_choice_is_left_to_gigaams_own_search(
     assert texts == [gigaams[:3], gigaams[3:]]
     assert alone == gigaams[:1]
     assert sizes == searches
-    assert len(heard) == 3
+    assert len(heard) == 3 + len(twice)
     after = REGISTRY.get_sample_value("asr_gigaam_searches_total")
     assert after == before + len(searches)
 
@@ -261,11 +279,44 @@ async def test_any_batch_of_the_service_fits_what_the_card_records(
         assert any(walk.fits(shared) for walk in recognizer.batches), seconds
 
 
-async def test_the_opened_model_is_warm_and_answers(
-    model_dir, chunks, gigaams, monkeypatch
+async def test_the_card_gives_its_memory_at_the_start(model, monkeypatch):
+    """The largest batches and a piece alone run before the first request."""
+    sizes = sizes_heard(monkeypatch)
+
+    with threads(Recognizer(model, NOISE)) as torch_engine:
+        await torch_engine.warm_up([Chunk(tiny.speech(1.0), "ru")] * 3)
+
+    assert sizes == [3, 3, 1]
+
+
+@pytest.mark.parametrize("onednn", [True, False])
+@pytest.mark.parametrize(
+    "settings", [quiet_settings(model=Model(device="cpu")), ON_CPU]
+)
+async def test_the_model_opens_and_answers_on_a_cpu(
+    model_dir, chunks, gigaams, monkeypatch, settings, onednn
 ):
-    """The largest batches and a piece alone run before the first request: the card
-    gives its memory at the start."""
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: onednn)
+    sizes = sizes_heard(monkeypatch)
+
+    async with open_model(model_dir, settings) as opened:
+        assert isinstance(opened.engine, TorchEngine)
+        assert (opened.engine.recognizer.encoder is None) == onednn
+        # A second of silence: the weights are read before the first request.
+        assert sizes == [1]
+        drafts = await opened.engine.shared(chunks[:3])
+        batch = await opened.engine.exact(chunks[:3])
+        alone = await opened.engine.alone(chunks[:3])
+
+    assert [draft.said for draft in drafts] == batch == alone == gigaams[:3]
+    assert sizes == [1, 3, 3, 1, 1, 1]
+    assert opened.name == "cpu-fp32"
+    assert opened.info.heads == ("e2e",)
+    assert opened.vad.step_sec == 0.04
+
+
+def sizes_heard(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Pieces in each batch the encoder hears from now on."""
     sizes: list[int] = []
     hear = Recognizer.hear
 
@@ -274,23 +325,7 @@ async def test_the_opened_model_is_warm_and_answers(
         return hear(self, batch, **kwargs)
 
     monkeypatch.setattr(Recognizer, "hear", seen)
-    settings = quiet_settings(
-        model=Model(device="cpu"),
-        batching=Batching(max_batch_seconds=60, rounding_noise=NOISE),
-        segmentation=Segmentation(fr_batch_size=3),
-    )
-
-    async with open_model(model_dir, settings) as opened:
-        assert sizes == [3, 3, 1]
-        drafts = await opened.engine.shared(chunks[:3])
-        batch = await opened.engine.exact(chunks[:3])
-        alone = await opened.engine.alone(chunks[:3])
-
-    assert [draft.said for draft in drafts] == batch == alone == gigaams[:3]
-    assert sizes == [3, 3, 1, 3, 3, 1, 1, 1]
-    assert opened.name == "torch-fp16"
-    assert opened.info.heads == ("e2e",)
-    assert opened.vad.step_sec == 0.04
+    return sizes
 
 
 def test_peak_memory_on_a_cpu_is_zero():

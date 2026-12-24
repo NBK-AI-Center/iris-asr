@@ -14,7 +14,7 @@ from asr.cli import compare, transcribe
 from asr.cli.manifest import entries_of
 from asr.inference.intake import running
 from asr.inference.loader import load_asr, load_vad
-from asr.settings import Segmentation, Settings
+from asr.settings import ON_CPU, Segmentation, Settings
 from tests import tiny
 from tests.apps import FakeEngine, opened, quiet_settings
 from tests.audio import encode
@@ -61,7 +61,7 @@ def test_the_fast_path_writes_what_the_reference_writes(
         "talk.mp3",
     ]
     for one, other in zip(ours, theirs, strict=True):
-        assert one["model"].pop("engine") == "torch-fp16"
+        assert one["model"].pop("engine") == "cpu-fp32"
         assert other["model"].pop("engine") == "reference-fp16"
         # gigaam's path runs both heads; the fast path runs e2e, to the same letter.
         assert set(other["heads"]) == {"e2e", "raw"}
@@ -72,7 +72,7 @@ def test_the_fast_path_writes_what_the_reference_writes(
     assert len(ours[0]["segments"]) > 1
     assert compare.main([str(reference), str(fast)]) == 0
     err = capsys.readouterr().err
-    assert "torch-fp16: 4 records (0 failed), " in err
+    assert "cpu-fp32: 4 records (0 failed), " in err
     assert "e2e: 4/4 texts equal (100.00%)" in err
     assert "raw: in one run only, not compared" in err
 
@@ -136,18 +136,23 @@ async def test_a_record_the_model_fails_on_does_not_stop_the_run(records, monkey
     assert outcomes[0][1].startswith("kk:")
 
 
-def test_options_change_only_what_they_name():
+@pytest.mark.parametrize(
+    ("device", "default"), [([], Settings()), (["--device", "cpu"], ON_CPU)]
+)
+def test_options_change_only_what_they_name(device, default):
     def settings(*options: str) -> Settings:
-        arguments = ["records", "--model", "model", *options]
+        arguments = ["records", "--model", "model", *device, *options]
         return transcribe._settings(transcribe._parser().parse_args(arguments))
 
-    default, plain = Settings(), settings()
+    plain = settings()
     changed = settings(
         "--rounding-noise", "0", "--batch-seconds", "240", "--workers", "8", "--fp32"
     )
 
     assert plain.segmentation == default.segmentation
-    assert plain.batching.rounding_noise == default.batching.rounding_noise
+    # Any time is given to a tool: the rest is what the service does.
+    patient = default.batching.model_copy(update={"batch_timeout": 3_600})
+    assert plain.batching == patient
     assert changed.batching.rounding_noise == 0
     assert changed.batching.max_batch_seconds == 240
     assert changed.audio.decode_workers == 8

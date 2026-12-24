@@ -8,6 +8,9 @@ others' next ones: its reader has no text yet.
 A piece whose text rounding could have changed is computed once more, alone (ADR 0012).
 So are the pieces of a batch that failed: one bad piece does not fail the others. Nobody
 is refused: room() holds the next record back while enough audio waits (ADR 0013).
+
+A CPU takes gigaam's batch by parts, to give the first texts sooner, and computes it
+whole if rounding could have changed any of them (ADR 0024).
 """
 
 import asyncio
@@ -15,6 +18,7 @@ import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import batched
 
 import numpy as np
 import structlog
@@ -98,11 +102,21 @@ class _Piece:
 
 
 @dataclass(slots=True, eq=False)
-class LongRecord:
-    """A long record's place in the queue: its batches still to compute, in order.
-    More come while it is cut."""
+class _Batch:
+    """One of gigaam's own batches of a long record."""
 
-    batches: deque[list[_Piece]] = field(default_factory=deque)
+    pieces: list[_Piece]
+    # A part of it was in doubt, so all of it is computed at once: the parts that still
+    # wait are not needed.
+    whole: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class LongRecord:
+    """A long record's place in the queue: its batches still to compute, each whole or
+    by parts, in order. More come while it is cut."""
+
+    parts: deque[tuple[_Batch, list[_Piece]]] = field(default_factory=deque)
     # None of them has gone to the model yet.
     new: bool = True
 
@@ -149,14 +163,17 @@ class MicroBatcher:
     def submit_long(
         self, record: LongRecord, batch: Iterable[Chunk]
     ) -> list[asyncio.Future[Said]]:
-        """The next of gigaam's own batches of a long record: it is computed as it is,
-        after the record's batches before it."""
+        """The next of gigaam's own batches of a long record: it is computed after the
+        record's batches before it."""
         pieces = [self._promise(chunk) for chunk in batch]
         if pieces:
-            # A record waits in turn only while it has a batch to compute.
-            if not record.batches:
+            # A record waits in turn only while it has something to compute.
+            if not record.parts:
                 self._long.append(record)
-            record.batches.append(pieces)
+            size = self.batching.long_items or len(pieces)
+            own = _Batch(pieces)
+            parts = batched(pieces, size, strict=False)
+            record.parts += [(own, list(part)) for part in parts]
             self._work.set()
         return [piece.said for piece in pieces]
 
@@ -225,7 +242,12 @@ class MicroBatcher:
         return self._compute(pieces) if pieces else None
 
     def _long_call(self) -> Coroutine[None, None, None] | None:
-        return self._compute(self._next_long()) if self._long else None
+        if not self._long:
+            return None
+        batch, pieces = self._next_long()
+        if len(pieces) == len(batch.pieces):
+            return self._compute(pieces)
+        return self._part(batch, pieces)
 
     def _next_short(self) -> list[_Piece]:
         """The next shared batch. Pieces nobody needs any more leave the queue."""
@@ -239,28 +261,46 @@ class MicroBatcher:
         self._short = [p for i, p in enumerate(waiting) if i not in chosen]
         return [p for i, p in enumerate(waiting) if i in chosen]
 
-    def _next_long(self) -> list[_Piece]:
+    def _next_long(self) -> tuple[_Batch, list[_Piece]]:
         """The first batch of a new long record, or a batch of the one whose turn it
         is."""
         record = next((item for item in self._long if item.new), self._long[0])
         self._long.remove(record)
         record.new = False
-        batch = record.batches.popleft()
-        if record.batches:
+        part = record.parts.popleft()
+        if record.parts:
             self._long.append(record)
-        return batch
+        return part
 
     async def _share(self, pieces: list[_Piece]) -> None:
+        self._repeat(await self._drafts(pieces))
+
+    async def _part(self, batch: _Batch, pieces: list[_Piece]) -> None:
+        """A few pieces of gigaam's batch. If one of the texts is in doubt, only the
+        whole batch says what gigaam writes."""
+        needed = [piece for piece in pieces if not piece.said.done()]
+        if batch.whole or not needed:
+            return
+        doubtful = await self._drafts(needed)
+        # Another part of the batch may have asked for it meanwhile.
+        if doubtful and not batch.whole:
+            batch.whole = True
+            await self._compute(batch.pieces)
+
+    async def _drafts(self, pieces: list[_Piece]) -> list[_Piece]:
+        """Computes pieces together and writes the texts that are sure. Returns the
+        pieces that still need one."""
         drafts = await self._call("shared", self.engine.shared, pieces)
         if drafts is None:
-            self._repeat(pieces)
-            return
+            return pieces
+        doubtful = []
         for piece, draft in zip(pieces, drafts, strict=True):
             if draft.sure:
                 _write(piece, draft.said)
             else:
                 piece.draft = draft.said.text
-                self._repeat([piece])
+                doubtful.append(piece)
+        return doubtful
 
     async def _compute(self, pieces: list[_Piece]) -> None:
         """A batch of gigaam's own. It runs whole while anyone needs a text of it:

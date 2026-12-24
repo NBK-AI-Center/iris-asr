@@ -92,6 +92,36 @@ async def test_the_model_hears_a_record_bit_for_bit_as_from_gigaam(
     ]
 
 
+async def test_a_doubt_on_a_cpu_is_settled_by_the_batch_gigaam_runs(
+    tmp_path, monkeypatch
+):
+    """A CPU takes a long record by parts. Here every choice is too close to be sure."""
+    model, vad, rules = tiny.asr(), tiny.vad(), Segmentation(fr_batch_size=4)
+    path = tmp_path / "record.wav"
+    soundfile.write(path, tiny.speech(75.0, seed=75), 16_000, subtype="PCM_16")
+    heard = tiny.listen(model, monkeypatch)
+    settings = quiet_settings(
+        segmentation=rules, batching=Batching(long_items=1, rounding_noise=10)
+    )
+
+    reference = by_gigaam(model, path, vad, rules)["e2e"]
+    theirs = heard.copy()
+    heard.clear()
+    with ThreadPoolExecutor(1) as one:
+        engine = TorchEngine(Recognizer(model, noise=10), one, one, one)
+        served = OpenedModel("tiny", engine, vad, INFO)
+        async with asyncio.timeout(30), running(served, settings) as intake:
+            transcript = await (await intake.take(path, "kk")).finished()
+
+    assert transcript.text == reference.text
+    whole = [batch for batch in heard if len(batch.lengths) == 4]
+    # The rest of the record, a batch of one piece, is as large as a part.
+    for batch, gigaams in zip(whole, theirs[:-1], strict=True):
+        assert torch.equal(batch.waves, gigaams.waves)
+        assert batch.lengths == gigaams.lengths
+    assert len(heard) > len(theirs)
+
+
 async def test_short_records_share_a_batch():
     """Records that come while the model is busy with two batches."""
     engine = FakeEngine(holds=["exact"])

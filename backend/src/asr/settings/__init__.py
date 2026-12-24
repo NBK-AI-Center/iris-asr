@@ -226,6 +226,9 @@ class Batching(BaseModel):
     # of it fits in the memory gigaam takes (measured on an H200: 1.3 MiB a second).
     max_batch_seconds: float = Field(default=450.0, gt=0)
     max_batch_items: int = Field(default=128, ge=1, le=1024)
+    # Pieces of a long record the model takes at once: a part of gigaam's batch. None:
+    # all of it, as gigaam does.
+    long_items: int | None = Field(default=None, ge=1, le=1024)
     # How far another shape of a batch may move the lead of one label over another. A
     # closer choice is computed once more, alone (ADR 0012).
     rounding_noise: float = Field(default=0.05, ge=0, le=10)
@@ -301,3 +304,25 @@ class Settings(BaseModel):
     limits: Limits = Field(default_factory=Limits)
     telemetry: Telemetry = Field(default_factory=Telemetry)
     tokens: Tokens = Field(default_factory=Tokens)
+
+
+# A machine without a card (ADR 0024). A CPU moves the weights before each product, for
+# one frame as for thousands: a minute of audio shares that price, and more of it would
+# only make the first text wait.
+ON_CPU = Settings(
+    model=Model(device="cpu"),
+    batching=Batching(
+        max_batch_seconds=60,
+        max_batch_items=16,
+        long_items=2,
+        # fp32 rounds 8,000 times finer than the fp16 of a card.
+        rounding_noise=0.002,
+        # The audio that waits lies in the memory of the machine.
+        max_queue_seconds=3_600,
+        # A slow computer is not a card that hangs.
+        batch_timeout=600,
+    ),
+    audio=Audio(decode_workers=2),
+    # Eight of the largest uploads.
+    limits=Limits(max_bodies_bytes=8 * 64 * 1024 * 1024),
+)

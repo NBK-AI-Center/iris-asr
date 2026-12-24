@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import numpy as np
 import pytest
@@ -34,7 +35,7 @@ class Card(FakeEngine):
 
 
 @asynccontextmanager
-async def serving(engine: FakeEngine, **changes: float) -> AsyncIterator[MicroBatcher]:
+async def serving(engine: FakeEngine, **changes: Any) -> AsyncIterator[MicroBatcher]:
     """The queue of a running service; its loop stops at the end, as at SIGTERM."""
     batcher = MicroBatcher(engine, Batching(**changes))
     loop = asyncio.create_task(batcher.serve())
@@ -263,6 +264,88 @@ async def test_a_batch_of_a_long_record_runs_whole_while_anyone_needs_it():
         assert (await needed).text == "exact 23"
 
     assert card.calls == [("exact", [22, 23])]
+
+
+async def test_a_cpu_takes_the_batch_of_a_long_record_by_parts():
+    """The first texts come sooner. A batch no larger than a part goes as it is."""
+    card = Card()
+    async with serving(card, long_items=2) as batcher:
+        futures = submit_long(batcher, [[chunk(20), chunk(21), chunk(22)], [chunk(23)]])
+
+        texts = await outcomes(futures)
+
+    assert texts == ["shared 20", "shared 21", "shared 22", "exact 23"]
+    assert card.calls == [
+        ("shared", [20, 21]),
+        ("shared", [22]),
+        ("exact", [23]),
+    ]
+
+
+async def test_a_doubtful_part_is_computed_again_as_the_whole_batch():
+    """Not alone: only gigaam's own batch rounds as gigaam does. The parts that still
+    wait are not needed then, and a text that is written stays."""
+    card = Card(doubts=[20, 22], holds=["shared", "exact"])
+    checked, corrected = total("asr_checked_pieces"), total("asr_corrected_pieces")
+    async with serving(card, long_items=2) as batcher:
+        futures = submit_long(batcher, [map(chunk, range(20, 26))])
+        await card.started.wait()
+        await asyncio.sleep(0.01)
+        # The two parts end. The whole batch is held, and the last part could go now.
+        card.go.set()
+        card.go.clear()
+        await asyncio.sleep(0.01)
+        card.go.set()
+
+        texts = await outcomes(futures)
+
+    assert texts == [
+        "exact 20",
+        "shared 21",
+        "exact 22",
+        "shared 23",
+        "exact 24",
+        "exact 25",
+    ]
+    # Two parts were on their way, each with a doubt: one batch settled both.
+    assert card.calls == [
+        ("shared", [20, 21]),
+        ("shared", [22, 23]),
+        ("exact", [20, 21, 22, 23, 24, 25]),
+    ]
+    assert total("asr_checked_pieces") == checked + 2
+    assert total("asr_corrected_pieces") == corrected + 2
+
+
+async def test_a_part_that_fails_does_not_fail_the_rest_of_its_batch():
+    card = Card(bad=[21], holds=["shared"])
+    async with serving(card, long_items=2) as batcher:
+        futures = submit_long(batcher, [map(chunk, range(20, 26))])
+        await card.started.wait()
+        await asyncio.sleep(0.01)
+        card.go.set()
+
+        assert await outcomes(futures) == [
+            "alone 20",
+            PieceFailed,
+            "shared 22",
+            "shared 23",
+            "alone 24",
+            "alone 25",
+        ]
+        assert not batcher.lost
+
+
+async def test_a_part_is_computed_only_for_the_pieces_somebody_needs():
+    card = Card()
+    async with serving(card, long_items=2) as batcher:
+        *unneeded, needed = submit_long(batcher, [map(chunk, range(20, 24))])
+        for text in unneeded:
+            text.cancel()
+
+        assert (await needed).text == "shared 23"
+
+    assert card.calls == [("shared", [23])]
 
 
 async def test_a_long_record_without_speech_has_no_texts():
