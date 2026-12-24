@@ -125,7 +125,6 @@ def test_pieces_come_before_the_record_is_decoded(vad):
 
     early, rest = decoded(samples, Cut(vad, Segmentation(vad_batch_size=1)))
 
-    # A group of speech whose pauses are all short is cut once it ends: here the last.
     assert early
     assert rest
     assert early[-1].end <= rest[0].start
@@ -177,12 +176,13 @@ def test_a_vad_that_reads_the_whole_record_hears_it_once_it_is_whole(tmp_path):
 
 def random_probs(rng: np.random.Generator, steps: int) -> np.ndarray:
     """Probabilities as a VAD gives them: speech, pauses, doubt; now and then speech
-    longer than any piece."""
+    longer than any piece. In half of the records nobody pauses for long."""
     probs = np.empty(steps, np.float32)
+    pause = int(rng.choice([6, 25]))
     at = 0
     while at < steps:
         kind = rng.choice(4, p=[0.4, 0.4, 0.15, 0.05])
-        mean = (150, 25, 5, 1_200)[kind]
+        mean = (150, pause, 5, 1_200)[kind]
         low, high = ((0.5, 1.0), (0.0, 0.35), (0.3, 0.6), (0.4, 1.0))[kind]
         length = min(int(rng.exponential(mean)) + 1, steps - at)
         probs[at : at + length] = rng.uniform(low, high, length)
@@ -223,6 +223,20 @@ def test_the_cut_in_blocks_equals_gigaams_on_any_probabilities(monkeypatch, seed
         found += cutter.settled(heard)
 
     assert found + cutter.finish(total) == expected
+
+
+def test_speech_without_long_pauses_is_cut_while_it_goes_on():
+    """A synthetic voice or an announcer: no pause is longer than merge_gap."""
+    phrase = np.repeat(np.array([0.9, 0.1], np.float32), [100, 8])
+    probs = np.resize(phrase, 30_000)
+    cutter = Cutter(STEP, Segmentation())
+
+    for upto in range(1_000, probs.size + 1, 1_000):
+        cutter.feed(probs[upto - 1_000 : upto])
+        given = cutter.settled(upto * STEP)
+        # What is left is a piece at most, and the phrase not ended yet.
+        behind = upto * STEP - (given[-1][1] if given else 0.0)
+        assert behind < 30.0 + 2 * phrase.size * STEP
 
 
 def test_silence_gives_no_pieces():
