@@ -326,6 +326,8 @@ def test_our_own_commands_say_what_gigaams_steps_say(
     assert found == expected
     recorded = {type(walk) for walk in (*ours.batches, *ours.singles)}
     assert recorded == {CardWalk if trouble is None else Walk}
+    # The log names the engine by this.
+    assert ours.by_kernels == (trouble is None)
 
 
 async def test_the_card_gives_its_memory_at_the_start(model, monkeypatch):
