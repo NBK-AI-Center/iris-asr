@@ -1,6 +1,6 @@
 [project]
 name = "asr"
-version = "0.1.0"
+version = "0.2.0"
 description = "Iris speech recognition: GigaAM with batched, exact inference"
 # 3.14: uuid.uuid7(), t-strings (PEP 750), remote debugging can be switched off (PEP 768).
 requires-python = ">=3.14"

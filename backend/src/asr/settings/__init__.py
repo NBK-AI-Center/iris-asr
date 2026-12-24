@@ -164,6 +164,8 @@ class Limits(BaseModel):
     # All uploads in memory together, a hundred of the largest. The next one waits
     # unread (ADR 0013).
     max_bodies_bytes: int = Field(default=100 * 64 * 1024 * 1024, ge=1_024)
+    # Seconds a body may stand still halfway: then its sender is gone (ADR 0027).
+    body_pause_seconds: float = Field(default=30.0, gt=0, le=3_600)
     # Requests at once, the waiting ones too: each holds a socket, and a process may be
     # allowed as few as 1 024 open files.
     max_concurrent_requests: int = Field(default=500, ge=1, le=10_000)
@@ -248,9 +250,18 @@ class Audio(BaseModel):
     # Seconds ffmpeg may spend on one file before the request fails. 3 hours of Opus
     # take 30 s of a fast core, and several times more on a busy server.
     decode_timeout: float = Field(default=300.0, gt=0, le=3_600)
+    # Of them, seconds until its first 30 s are read: 0.1 as a rule. A file made to take
+    # longer would hold a place that short records need (ADR 0027).
+    look_timeout: float = Field(default=30.0, gt=0, le=3_600)
     # Long records decoded and cut at once; each holds up to max_seconds of float32.
     # Beside them as many files are read up to 30 s: the short ones never wait for them.
     decode_workers: int = Field(default=4, ge=1, le=64)
+    # And so many more long records, if they are quick to read: a call does not wait
+    # until hours of sound are read (ADR 0027).
+    quick_workers: int = Field(default=2, ge=0, le=64)
+    # Quick to read: at most so many bytes, ten minutes at 128 kbit/s, or a WAV. A wrong
+    # guess costs time, never a text.
+    quick_bytes: int = Field(default=10 * 1024 * 1024, ge=0)
 
 
 class Stream(BaseModel):
@@ -325,7 +336,9 @@ ON_CPU = Settings(
         # A slow computer is not a card that hangs.
         batch_timeout=600,
     ),
-    audio=Audio(decode_workers=2),
+    # Files are read much faster than a CPU transcribes them, and what is read lies in
+    # the same memory.
+    audio=Audio(decode_workers=1, quick_workers=1),
     # Eight of the largest uploads.
     limits=Limits(max_bodies_bytes=8 * 64 * 1024 * 1024),
 )

@@ -6,13 +6,14 @@ come before the rest is decoded (ADR 0019).
 
 Decoded audio is large, 230 MB an hour, so only a few long records are decoded at once,
 and none while the model has enough to do (ADR 0013). A record that has to wait is kept
-as the file it came as and read anew; the others are decoded once (ADR 0020).
+as the file it came as and read anew; the others are decoded once (ADR 0020). A call
+does not wait for hours of sound to be read (ADR 0027).
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
 from concurrent.futures import Executor, ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -22,8 +23,14 @@ from typing import Any
 
 import numpy as np
 
-from asr.inference.audio import SAMPLE_RATE, Decoder, Progress
-from asr.inference.batching import LongRecord, MicroBatcher
+from asr.inference.audio import (
+    SAMPLE_RATE,
+    AudioUnreadable,
+    Decoder,
+    Progress,
+    is_quick,
+)
+from asr.inference.batching import SILENCE, LongRecord, MicroBatcher, ModelLost
 from asr.inference.engine import PIECE_SECONDS, Chunk, OpenedModel, stream_of_its_own
 from asr.inference.segmentation import Cut, Piece
 from asr.inference.transcript import Record, Said, Transcript, assemble, whole
@@ -90,6 +97,8 @@ class Queued:
             item.cancel()
 
     def _ended(self, work: asyncio.Task[Record]) -> None:
+        # The work holds its frames, they hold the sound and this object.
+        self._work = None
         if work.cancelled():
             self.record.cancel()
         elif (error := work.exception()) is not None:
@@ -165,37 +174,62 @@ class Intake:
     # The VAD runs here, one record at a time, on a stream of the card of its own: it
     # does not wait for the encoder's batches, nor they for it.
     cutter: Executor
-    # Files whose first 30 s are read at once: no long record holds a place here.
+    # Files whose first 30 s are read at once: no long record holds a place here, nor a
+    # file that takes longer than look_timeout seconds.
     looks: asyncio.Semaphore
-    # A long record keeps its turn until its pieces are in the queue.
+    look_timeout: float
+    # A long record keeps its turn until its pieces are in the queue. A file that is not
+    # quick to read takes a slow turn too. There are fewer of them: the last turns are
+    # for the files that give them back in a second or so.
     turns: asyncio.Semaphore
+    slow_turns: asyncio.Semaphore
+    # A file of at most so many bytes is quick to read.
+    quick_bytes: int
 
     async def take(
         self, source: bytes | Path, language: str, *, words: bool = False
     ) -> Queued:
         """Decodes a file, cuts it and puts its pieces in the queue; a long record's
         come while it is decoded. words: the model times the words."""
+        if self.batcher.lost:
+            raise ModelLost
+        # A file on disk comes from the tools of cli/: no call waits for it.
+        quick = isinstance(source, bytes) and is_quick(source, self.quick_bytes)
         cut = Cut(self.vad, self.segmentation)
         async with self.looks:
             # The first mark says that the record is long, the others are the VAD's.
             reading = self._read(source, chain([SHORT + 1], cut.marks()))
+            long = None
             try:
-                long = await reading.news.get() is not None
+                async with asyncio.timeout(self.look_timeout):
+                    long = await reading.news.get() is not None
+            except TimeoutError:
+                reading.stop()
             except asyncio.CancelledError:
                 reading.stop()
                 raise
+            if long is None:
+                # Not raised above: with the timeout's error in it, it would keep the
+                # whole file in memory until the garbage collector comes.
+                raise AudioUnreadable
         if not long:
             # A copy: the decoder's array has room for the longest record.
             record = whole((await reading.samples).copy())
             return Queued.of(
                 record, self.batcher.submit(_chunks(record.pieces, language, words))
             )
-        goes_on = self.batcher.has_room and not self.turns.locked()
+        goes_on = (
+            self.batcher.has_room
+            and not self.turns.locked()
+            and (quick or not self.slow_turns.locked())
+        )
         if not goes_on:
             reading.stop()
         queued = Queued()
         begun = reading if goes_on else None
-        queued.follow(self._take_long(queued, begun, cut, source, language, words))
+        queued.follow(
+            self._take_long(queued, quick, begun, cut, source, language, words)
+        )
         return queued
 
     def _read(self, source: bytes | Path, marks: Iterable[int]) -> _Reading:
@@ -204,17 +238,17 @@ class Intake:
     async def _take_long(
         self,
         queued: Queued,
+        quick: bool,
         reading: _Reading | None,
         cut: Cut,
         source: bytes | Path,
         language: str,
         words: bool,
     ) -> Record:
-        """Cuts a long record while it is read; reading: if that goes on already. Each
-        of gigaam's batches of its pieces goes to the queue once it is full, as
-        transcribe_longform() makes them: fr_batch_size pieces in a row, the last batch
-        the rest."""
-        loop = asyncio.get_running_loop()
+        """Cuts a long record while it is read; quick: it may take the last turns;
+        reading: if that goes on already. Each of gigaam's batches of its pieces goes to
+        the queue once it is full, as transcribe_longform() makes them: fr_batch_size
+        pieces in a row, the last batch the rest."""
         place = LongRecord()
         pieces: list[Piece] = []
         size = self.segmentation.fr_batch_size
@@ -229,30 +263,69 @@ class Intake:
                 chunks = _chunks(batch, language, words)
                 queued.add(self.batcher.submit_long(place, chunks))
 
-        async with self.turns:
+        async with nullcontext() if quick else self.slow_turns, self.turns:
             if reading is None:
+                # The card may be lost since: the others that wait need not find out
+                # one by one.
+                if self.batcher.lost:
+                    raise ModelLost
                 await self.batcher.room()
                 reading = self._read(source, cut.marks())
             try:
                 while (samples := await reading.news.get()) is not None:
-                    queue(await loop.run_in_executor(self.cutter, cut.heard, samples))
+                    queue(await self._listen(cut.heard, samples))
+                    # A full queue takes no more of it: a call would wait for the room.
+                    await self.batcher.room()
                 samples = await reading.samples
-                rest = await loop.run_in_executor(self.cutter, cut.end, samples)
-                queue(rest, last=True)
+                queue(await self._listen(cut.end, samples), last=True)
             finally:
                 # The client went away or a step failed: the rest is not needed.
                 reading.stop()
         return Record(samples.size / SAMPLE_RATE, pieces)
 
+    async def _listen(
+        self, step: Callable[[np.ndarray], list[Piece]], samples: np.ndarray
+    ) -> list[Piece]:
+        """A step of the VAD. While only long records come, no batch would find out that
+        the card hangs or is gone: this does (ADR 0027)."""
+        try:
+            return await self._on_card(step, samples)
+        except TimeoutError as error:
+            self.batcher.lose(error)
+            raise ModelLost from error
+        except Exception as error:
+            # This record's fault, or the card's: silence tells which.
+            silence = Cut(self.vad, self.segmentation).end, SILENCE.samples
+            try:
+                await self._on_card(*silence)
+            except Exception:  # noqa: BLE001 - whatever it is, silence should pass
+                self.batcher.lose(error)
+                raise ModelLost from error
+            raise
+
+    async def _on_card(
+        self, step: Callable[[np.ndarray], list[Piece]], samples: np.ndarray
+    ) -> list[Piece]:
+        loop, limit = asyncio.get_running_loop(), self.batcher.batching.batch_timeout
+        call = self.cutter.submit(step, samples)
+        # Not the request's: a client that leaves would take the deadline along, and a
+        # card that hangs would stay unnoticed.
+        late = loop.call_later(limit, self.batcher.lose, TimeoutError())
+        call.add_done_callback(lambda _: loop.call_soon_threadsafe(late.cancel))
+        async with asyncio.timeout(limit):
+            return await asyncio.wrap_future(call)
+
 
 @asynccontextmanager
 async def running(model: OpenedModel, settings: Settings) -> AsyncIterator[Intake]:
     """The queue, its loop and the threads of audio, for as long as the block runs."""
-    workers = settings.audio.decode_workers
+    workers, quick = settings.audio.decode_workers, settings.audio.quick_workers
     batcher = MicroBatcher(model.engine, settings.batching)
     own = partial(stream_of_its_own, next(model.vad.parameters()).device)
     with (
-        ThreadPoolExecutor(2 * workers, thread_name_prefix="asr-files") as files,
+        ThreadPoolExecutor(
+            2 * workers + quick, thread_name_prefix="asr-files"
+        ) as files,
         ThreadPoolExecutor(1, thread_name_prefix="asr-vad", initializer=own) as cutter,
     ):
         serving = asyncio.create_task(batcher.serve(), name="asr-batcher")
@@ -267,7 +340,10 @@ async def running(model: OpenedModel, settings: Settings) -> AsyncIterator[Intak
                 files=files,
                 cutter=cutter,
                 looks=asyncio.Semaphore(workers),
-                turns=asyncio.Semaphore(workers),
+                look_timeout=settings.audio.look_timeout,
+                turns=asyncio.Semaphore(workers + quick),
+                slow_turns=asyncio.Semaphore(workers),
+                quick_bytes=settings.audio.quick_bytes,
             )
         finally:
             serving.cancel()

@@ -528,6 +528,35 @@ async def test_a_request_leaves_no_sound_in_memory(identity, record, limit, stre
     assert peak > len(record)
 
 
+async def test_a_client_that_leaves_a_stream_leaves_no_sound(identity):
+    """The same for a client that went away while its record was cut."""
+    early = Segmentation(fr_batch_size=1, vad_batch_size=1)
+    app = app_for(quiet_settings(segmentation=early))
+    record = wav(tiny.speech(180.0, seed=6))
+
+    async def leave() -> None:
+        steps = app.state.transcriber.transcribe(record, "kk")
+        assert isinstance(await anext(steps), service.Piece)
+        await steps.aclose()
+        # What was cancelled has yet to end.
+        await asyncio.sleep(0.2)
+
+    try:
+        async with serving(app, identity):
+            await leave()
+            gc.collect()
+            gc.disable()
+            tracemalloc.start()
+            await leave()
+        kept, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+
+    assert kept < len(record) / 4
+    assert peak > len(record)
+
+
 def form_of(audio: bytes, **fields: str) -> httpx.Request:
     """The client's request, to be sent by hand: call() plays the server's side."""
     return httpx.Request(

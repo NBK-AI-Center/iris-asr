@@ -13,6 +13,7 @@ from prometheus_client import REGISTRY
 
 from asr.inference.batching import (
     BATCH_FAILURES,
+    NEW_IN_A_ROW,
     LongRecord,
     MicroBatcher,
     ModelLost,
@@ -257,6 +258,32 @@ async def test_the_first_batch_of_a_new_long_record_goes_before_the_others_next(
     ]
 
 
+async def test_new_long_records_do_not_hold_the_others_for_ever():
+    """A client that sends its archive at full speed leaves a turn for those who came
+    before."""
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        futures = submit_long(batcher, [[chunk(20)], [chunk(21)], [chunk(22)]])
+        await card.started.wait()
+        await asyncio.sleep(0.01)
+        for _ in range(2 * NEW_IN_A_ROW):
+            futures += submit_long(batcher, [[chunk(5)]])
+        futures += submit_long(batcher, [[chunk(6)]])
+        card.go.set()
+        await outcomes(futures)
+
+    crowd = [[5]] * NEW_IN_A_ROW
+    # Two were on their way before the others came.
+    assert [pieces for _, pieces in card.calls] == [
+        [20],
+        [21],
+        *crowd,
+        [22],
+        *crowd,
+        [6],
+    ]
+
+
 async def test_two_batches_are_on_their_way_at_once():
     """One heard, one searched (engine.py); the next one waits for a turn."""
     card = Card(holds=["exact"])
@@ -302,6 +329,28 @@ async def test_few_batches_wait_for_gigaams_own_search():
         assert await outcomes(futures) == [f"gigaam {s}" for s in range(20, 30)]
 
 
+@pytest.mark.parametrize("kind", ["exact", "gigaam"])
+async def test_a_batch_that_fails_once_is_computed_whole_again(kind):
+    """Apart its pieces may round to other texts than gigaam's."""
+
+    class Slip(Card):
+        async def _call(self, name: str, chunks: list[Chunk]) -> list[Said]:
+            slip = name == kind and all(call[0] != kind for call in self.calls)
+            said = await super()._call(name, chunks)
+            if slip:
+                raise RuntimeError("out of memory")
+            return said
+
+    card = Slip(close=[20])
+    async with serving(card) as batcher:
+        futures = submit_long(batcher, [[chunk(20), chunk(21)]])
+
+        assert await outcomes(futures) == ["gigaam 20", "gigaam 21"]
+        assert not batcher.lost
+
+    assert "alone" not in {name for name, _ in card.calls}
+
+
 async def test_a_batch_whose_search_fails_is_computed_piece_by_piece():
     card = Card(close=[20])
     async with serving(card) as batcher:
@@ -316,7 +365,8 @@ async def test_a_batch_whose_search_fails_is_computed_piece_by_piece():
         card.settle = settle  # type: ignore[method-assign]
         assert not batcher.lost
     after = REGISTRY.get_sample_value("asr_batch_failures_total", {"kind": "gigaam"})
-    assert after == (failures or 0) + 1
+    # Once more whole, before its pieces go alone.
+    assert after == (failures or 0) + 2
 
 
 async def failing(own: Own) -> list[Said]:
@@ -505,6 +555,19 @@ async def test_a_card_that_hangs_is_lost(kind):
         )
 
         assert set(await outcomes(futures)) == {ModelLost}
+        assert batcher.lost
+
+
+async def test_the_loss_of_the_card_may_be_told_from_outside():
+    """The VAD is on the card too, and may be the first to miss it."""
+    card = Card(holds=["exact"])
+    async with serving(card) as batcher:
+        futures = submit_long(batcher, [[chunk(20)], [chunk(21)], [chunk(22)]])
+        await card.started.wait()
+
+        batcher.lose(RuntimeError("the card is gone"))
+
+        assert await outcomes(futures) == [ModelLost] * 3
         assert batcher.lost
 
 

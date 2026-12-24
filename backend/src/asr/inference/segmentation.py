@@ -5,9 +5,9 @@ follows the decoder. The VAD hears a record in calls of vad_batch_size windows o
 each window on its own, so it can hear a record block by block as it is decoded: the
 very calls it makes on the whole record, with the same samples and shapes, so the same
 bits. A piece is given as soon as no later audio can change it: a pause longer than
-merge_gap has closed it, and its padding is decoded. The rules of the cut are those of
-segment_audio_file, line by line; tests/inference/test_segmentation.py checks that both
-give the same boundaries.
+merge_gap has closed it, or the speech goes on past the limit of a piece (ADR 0028). The
+rules of the cut are those of segment_audio_file, line by line;
+tests/inference/test_segmentation.py checks that both give the same boundaries.
 """
 
 import math
@@ -141,6 +141,8 @@ class Cutter:
         self._temp_end: int | None = None
         # Segments of speech that has ended, not yet in a piece given.
         self._segs: list[Bounds] = []
+        # Where the next piece starts, if it goes on from the last one given.
+        self._from: float | None = None
 
     def feed(self, probs: np.ndarray) -> None:
         """The next probabilities of the record, and the speech they end."""
@@ -170,23 +172,23 @@ class Cutter:
 
         heard: seconds of the record decoded so far. A group of segments is closed
         once later speech cannot start within merge_gap of its end, and its padded end
-        is decoded: then the whole record cuts it the same way.
+        is decoded: then the whole record cuts it the same way. A group that goes on
+        gives the pieces it is already too long for.
         """
         # Later speech starts here at the soonest: where the speech going on began,
         # or past the last probability.
         later = self._seconds(self._start if self._triggered else self._probs.size)
-        groups = _groups(self._segs, self._rules)
         given: list[Bounds] = []
-        closed = 0
-        for index, (i, j) in enumerate(groups):
-            last = index == len(groups) - 1
-            if last and later - self._segs[j][1] <= self._rules.merge_gap + EPSILON:
-                break
-            if self._segs[j][1] + self._rules.pad > heard:
-                break
-            given += _split(self._segs, i, j, heard, self._rules)
-            closed = j + 1
-        del self._segs[:closed]
+        closed = True
+        while self._segs and closed:
+            size = self._group()
+            end = self._segs[size - 1][1]
+            after = self._segs[size][0] if size < len(self._segs) else later
+            closed = (
+                after - end > self._rules.merge_gap + EPSILON
+                and end + self._rules.pad <= heard
+            )
+            given += self._split(size, heard, closed=closed)
         return given
 
     def finish(self, total: float) -> list[Bounds]:
@@ -196,9 +198,8 @@ class Cutter:
             self._speech(start, total)
         self._triggered = False
         pieces: list[Bounds] = []
-        for i, j in _groups(self._segs, self._rules):
-            pieces += _split(self._segs, i, j, total, self._rules)
-        self._segs.clear()
+        while self._segs:
+            pieces += self._split(self._group(), total, closed=True)
         return pieces
 
     def _seconds(self, step: int) -> float:
@@ -215,36 +216,41 @@ class Cutter:
         )
         self._segs += pairwise([start, *cuts, end])
 
+    def _group(self) -> int:
+        """Segments in the first group: pauses within it are at most merge_gap."""
+        for size, (one, other) in enumerate(pairwise(self._segs), start=1):
+            if other[0] - one[1] > self._rules.merge_gap + EPSILON:
+                return size
+        return len(self._segs)
 
-def _groups(segs: list[Bounds], rules: Segmentation) -> list[list[int]]:
-    """[first, last] segment of each group: pauses within it are at most merge_gap."""
-    groups: list[list[int]] = []
-    for q in range(len(segs)):
-        if groups and segs[q][0] - segs[q - 1][1] <= rules.merge_gap + EPSILON:
-            groups[-1][1] = q
-        else:
-            groups.append([q, q])
-    return groups
+    def _split(self, size: int, heard: float, *, closed: bool) -> list[Bounds]:
+        """The pieces of the first group, of size segments, padded, split at its longest
+        pauses to fit the limit.
 
-
-def _split(
-    segs: list[Bounds], i: int, j: int, total: float, rules: Segmentation
-) -> list[Bounds]:
-    """The pieces of one group, padded, split at its longest pauses to fit the limit."""
-    limit = rules.strict_limit_duration
-    found: list[Bounds] = []
-    start = max(0.0, segs[i][0] - rules.pad)
-    end = min(total, segs[j][1] + rules.pad)
-    k = i
-    while end - start > limit + EPSILON:
-        candidates = []
-        for m in range(k, j):
-            middle = (segs[m][1] + segs[m + 1][0]) / 2
-            if middle - start > limit + EPSILON:
-                break
-            candidates.append((segs[m + 1][0] - segs[m][1], middle, m))
-        _, middle, m = max(candidates)
-        found.append((start, middle))
-        start, k = middle, m + 1
-    found.append((start, end))
-    return found
+        A piece looks for its pause no further than the limit from its start. So once a
+        segment ends past that, the piece is settled, though the group goes on: a later
+        pause lies past the limit too.
+        """
+        rules, segs = self._rules, self._segs
+        limit = rules.strict_limit_duration
+        found: list[Bounds] = []
+        start = self._from
+        if start is None:
+            start = max(0.0, segs[0][0] - rules.pad)
+        end = min(heard, segs[size - 1][1] + (rules.pad if closed else 0.0))
+        k = 0
+        while end - start > limit + EPSILON:
+            candidates = []
+            for m in range(k, size - 1):
+                middle = (segs[m][1] + segs[m + 1][0]) / 2
+                if middle - start > limit + EPSILON:
+                    break
+                candidates.append((segs[m + 1][0] - segs[m][1], middle, m))
+            _, middle, m = max(candidates)
+            found.append((start, middle))
+            start, k = middle, m + 1
+        if closed:
+            found.append((start, end))
+        self._from = None if closed else start
+        del segs[: size if closed else k]
+        return found

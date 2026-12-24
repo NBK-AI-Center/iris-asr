@@ -22,6 +22,7 @@ from asr.inference.audio import (
     Progress,
     Stopped,
     file_of,
+    is_quick,
     sniff,
 )
 from tests import tiny
@@ -55,6 +56,14 @@ def source(tmp_path_factory) -> Path:
 )
 def test_the_type_comes_from_the_first_bytes(head, kind):
     assert sniff(head) == kind
+
+
+@pytest.mark.parametrize(
+    ("head", "size", "expected"),
+    [(b"ID3", 100, True), (b"ID3", 101, False), (b"RIFF", 101, True)],
+)
+def test_a_small_file_or_a_wav_is_quick_to_read(head, size, expected):
+    assert is_quick(head.ljust(size, b"\0"), 100) is expected
 
 
 def test_a_16_khz_mono_wav_equals_gigaams_ffmpeg_read(tmp_path):

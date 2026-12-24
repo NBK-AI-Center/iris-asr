@@ -49,6 +49,13 @@ class Forbidden(DomainError):
     code = "common.FORBIDDEN"
 
 
+class TimedOut(DomainError):
+    """The request body stopped coming before its end."""
+
+    status = 408
+    code = "common.REQUEST_TIMEOUT"
+
+
 class TooLarge(DomainError):
     """The request body is over the limit."""
 

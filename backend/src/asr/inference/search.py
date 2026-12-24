@@ -133,13 +133,13 @@ class CardWalk(Walk):
 
 
 def proved(ours: CardWalk, plain: Walk, memory: Any, noise: float) -> bool:
-    """Records our walk. False if the card does not run it or finds other labels than by
-    PyTorch's steps: then those run."""
+    """Records our walk. False if the card does not run it or finds other labels or
+    leads than by PyTorch's steps: then those run."""
     try:
         ours.record(memory)
-        if same_labels(ours, plain, noise):
+        if same_search(ours, plain, noise):
             return True
-        reason = "other labels"
+        reason = "other labels or leads"
     # A card that is broken stops PyTorch's steps too, and with them the start.
     except RuntimeError as error:
         reason = str(error)
@@ -148,8 +148,9 @@ def proved(ours: CardWalk, plain: Walk, memory: Any, noise: float) -> bool:
 
 
 @torch.inference_mode()
-def same_labels(one: Walk, other: Walk, noise: float) -> bool:
-    """Whether both find the same labels in the same frames. The frames are noise that
+def same_search(one: Walk, other: Walk, noise: float) -> bool:
+    """Whether both find the same labels in the same frames, and by the same leads: a
+    lead that comes out too large would hide a close choice. The frames are noise that
     grows from silence: at first a piece says nothing, at the end something in each."""
     room, size = one.room, min(PROOF_FRAMES, len(one.room) // one.rows)
     random = torch.Generator(room.device).manual_seed(0)
@@ -176,6 +177,15 @@ def same_labels(one: Walk, other: Walk, noise: float) -> bool:
         for ours, theirs in zip(found, expected, strict=True)
         if ours.sure and theirs.sure
     ]
-    return 2 * len(sure) > one.rows and all(
-        ours.labels == theirs.labels for ours, theirs in sure
-    )
+    if 2 * len(sure) <= one.rows or any(a.labels != b.labels for a, b in sure):
+        return False
+    left = one.run(frames, lengths, noise)
+    # On frames this loud cuDNN rounds the LSTM too coarse to judge a lead by.
+    with torch.backends.cudnn.flags(enabled=False):
+        right = other.run(frames, lengths, noise)
+    count = min(len(left.position), len(right.position))
+    # After a close choice a piece may read other frames or remember another label.
+    place = left.position[:count] == right.position[:count]
+    same = (place & (left.token[:count] == right.token[:count])).all(0)
+    shift = (left.best[:count, same] - right.best[:count, same]).diff().abs()
+    return 2 * int(same.sum()) > one.rows and bool((shift <= noise).all())

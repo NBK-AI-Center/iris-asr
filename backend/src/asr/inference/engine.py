@@ -133,6 +133,14 @@ class Recognizer:
     def device(self) -> torch.device:
         return cast(torch.device, next(self.model.parameters()).device)
 
+    @property
+    def by_kernels(self) -> bool:
+        """Whether the card took all of our commands: the encoder's, and those of the
+        search in every size it has recorded."""
+        walks = *self.batches, *self.singles
+        searches = all(isinstance(walk, CardWalk) for walk in walks)
+        return isinstance(self.encoder, Encoder) and searches
+
     @torch.inference_mode()
     def record(self, walks: list[Walk], rows: Iterable[int], frames: int) -> None:
         """The card records the search for batches of up to so many pieces, from small
@@ -439,7 +447,7 @@ async def open_model(folder: Path, settings: Settings) -> AsyncIterator[OpenedMo
         batch = [_silence(PIECE_SECONDS)] * largest
         await engine.record(batch, settings.batching.max_batch_items)
         await engine.warm_up(batch)
-        steps = "torch" if ours is None else "kernels"
+        steps = "kernels" if recognizer.by_kernels else "torch"
         name = f"{steps}-fp16" if fp16 else f"{steps}-fp32"
         yield OpenedModel(name, engine, vad, info)
 
