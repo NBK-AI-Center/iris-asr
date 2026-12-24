@@ -422,11 +422,13 @@ async def test_there_is_room_again_once_enough_texts_are_written():
         room = asyncio.create_task(batcher.room())
         await card.started.wait()
         assert not room.done()
+        assert batcher.filled == 1
 
         card.go.set()
         await room
 
         assert await outcomes(futures) == ["shared 1", "shared 2"]
+        assert batcher.filled == 0
         assert REGISTRY.get_sample_value("asr_queue_seconds") == 0
 
 

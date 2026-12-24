@@ -10,6 +10,7 @@ Call setup_observability() once, after the app is created and before it starts
 serving.
 """
 
+import errno
 import logging
 import os
 import re
@@ -146,7 +147,7 @@ def setup_observability(
     environment: str,
     otlp_endpoint: str | None,
     sample_ratio: float = 1.0,
-    metrics: tuple[str, int] | None = None,
+    metrics: tuple[str, range] | None = None,
 ) -> None:
     """Wire logs, traces and metrics.
 
@@ -154,7 +155,7 @@ def setup_observability(
     "https://..." without a mesh. None only when environment is "local": spans then
     go to stderr. Anywhere else a missing endpoint stops the start, so spans never
     mix with the logs.
-    metrics: the host and port of /metrics; None, no metrics server.
+    metrics: the host of /metrics and the ports it may take; None, no metrics server.
     """
     if otlp_endpoint is None and environment != LOCAL_ENVIRONMENT:
         raise ValueError(
@@ -196,8 +197,20 @@ def setup_observability(
     # The instrumentors have no annotations: hence the type: ignore below.
     HTTPXClientInstrumentor().instrument(tracer_provider=provider)  # type: ignore[no-untyped-call]
     if metrics is not None:
-        host, port = metrics
-        start_http_server(port, addr=host)  # its own port: the gateway never exposes it
+        _serve_metrics(*metrics)
+
+
+def _serve_metrics(host: str, ports: range) -> None:
+    """/metrics on a port of its own, which the gateway never exposes: the first one no
+    other process of this machine has taken."""
+    for port in ports:
+        try:
+            start_http_server(port, addr=host)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or port == ports[-1]:
+                raise
+        else:
+            return
 
 
 class RequestTelemetry:

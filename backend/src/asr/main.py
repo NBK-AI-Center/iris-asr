@@ -74,6 +74,7 @@ def create_app(
     app.state.environment = environment
     app.state.opener = open_model
     collector = environment.otlp_endpoint
+    port, ports = environment.metrics_port, settings.telemetry.metrics_ports
     # Added last, so its middleware runs first: limit refusals get a request id too.
     setup_observability(
         app,
@@ -82,7 +83,7 @@ def create_app(
         environment=environment.deployment_environment,
         otlp_endpoint=str(collector) if collector else None,
         sample_ratio=settings.telemetry.trace_sample_ratio,
-        metrics=(environment.metrics_host, environment.metrics_port)
+        metrics=(environment.metrics_host, range(port, port + ports))
         if settings.telemetry.serve_metrics
         else None,
     )

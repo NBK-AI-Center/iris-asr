@@ -64,6 +64,11 @@ class Transcriber:
         """True once the card hangs or is gone: only a new process helps."""
         return self.intake.batcher.lost
 
+    @property
+    def filled(self) -> float:
+        """How full the queue is: 1, and the next record waits undecoded."""
+        return self.intake.batcher.filled
+
     def language(self, requested: str | None) -> str:
         """The tag the model gets. A model without languages takes any tag."""
         tag = requested or self.default_language

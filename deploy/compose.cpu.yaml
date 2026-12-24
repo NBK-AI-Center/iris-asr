@@ -11,9 +11,11 @@ services:
       - --proxy-headers
       - --no-access-log
       - --no-server-header
+      # A long recording takes a CPU minutes: what has begun is finished.
       - --timeout-graceful-shutdown
-      - "20"
+      - "600"
     environment:
       # The image gives the model four cores: beside a GPU that is enough.
       OMP_NUM_THREADS: ${CORES:-4}
     deploy: !reset null
+    stop_grace_period: 610s

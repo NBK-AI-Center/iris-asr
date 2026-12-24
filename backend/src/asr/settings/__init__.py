@@ -286,6 +286,9 @@ class Telemetry(BaseModel):
     # False: no /metrics server, for tests that build many apps in one process. Where
     # it listens is an address, so the environment names it (Environment).
     serve_metrics: bool = True
+    # Ports /metrics may take, from the one the environment names: the first free one.
+    # Several replicas on one machine need several (cluster.py).
+    metrics_ports: int = Field(default=1, ge=1, le=64)
     # Share of traces kept. The first service of a trace decides for the rest.
     trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
 

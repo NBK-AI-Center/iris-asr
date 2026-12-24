@@ -144,6 +144,11 @@ class MicroBatcher:
             BATCH_FAILURES.labels(kind)
 
     @property
+    def filled(self) -> float:
+        """The audio whose text is not written yet, as a share of what may wait."""
+        return self._samples / SAMPLE_RATE / self.batching.max_queue_seconds
+
+    @property
     def has_room(self) -> bool:
         """Whether room() would return at once."""
         return self._room.is_set()

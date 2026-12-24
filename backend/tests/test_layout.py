@@ -11,6 +11,7 @@ ALLOWED = [
     r"(.+/)?__init__\.py",
     r"main\.py",
     r"worker\.py",
+    r"cluster\.py",  # ADR 0025
     r"api/(auth|codes|headers|health|limits|observability|problems|schemas)\.py",
     r"api/v\d+/[a-z_]+/(http|service|codes|workflows|activities)\.py",
     r"api/v\d+/[a-z_]+/schemas/(request|response)\.py",

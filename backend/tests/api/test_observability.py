@@ -1,5 +1,6 @@
 """Telemetry: one JSON line per request, shared metric names, no personal data."""
 
+import errno
 import json
 import logging
 import time
@@ -11,6 +12,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from prometheus_client import REGISTRY
 
+from asr.api import observability
 from asr.api.observability import (
     WithoutPersonalData,
     mask_personal_data,
@@ -142,3 +144,36 @@ def test_a_stand_without_a_collector_does_not_start():
             otlp_endpoint=None,
             metrics=None,
         )
+
+
+def test_processes_of_one_machine_serve_metrics_on_ports_of_their_own(monkeypatch):
+    """Replicas of a Ray cluster share a machine and its environment (cluster.py)."""
+    taken = {9464}
+
+    def start(port, addr):
+        if port in taken:
+            raise OSError(errno.EADDRINUSE, "taken")
+        taken.add(port)
+
+    monkeypatch.setattr(observability, "start_http_server", start)
+
+    observability._serve_metrics("127.0.0.1", range(9464, 9466))
+    assert taken == {9464, 9465}
+
+    # Without /metrics a replica would run unseen.
+    with pytest.raises(OSError, match="taken"):
+        observability._serve_metrics("127.0.0.1", range(9464, 9466))
+
+
+def test_an_address_that_cannot_be_taken_stops_the_start(monkeypatch):
+    tried = []
+
+    def start(port, addr):
+        tried.append(port)
+        raise OSError(errno.EADDRNOTAVAIL, "no such address")
+
+    monkeypatch.setattr(observability, "start_http_server", start)
+
+    with pytest.raises(OSError, match="no such address"):
+        observability._serve_metrics("192.0.2.15", range(9464, 9466))
+    assert tried == [9464]

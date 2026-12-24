@@ -414,6 +414,13 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
   more than the length limit.
 - **On Kubernetes,** set `enableServiceLinks: false` in the pod: a Service named `asr` would add `ASR_PORT` and
   the like to the environment, and the service does not start on a variable it does not know.
+- **On a Ray cluster,** where several models share the GPUs, the service is a Ray Serve application,
+  `asr.cluster:app`: a replica is the whole service on one GPU, and Ray adds replicas by the requests and by the
+  audio that waits. [deploy/ray/](deploy/ray/) holds the config for `serve deploy` and an example for Kubernetes with
+  KubeRay. Build the image with `--build-arg EXTRAS="--extra ray"`: it then also holds HAProxy (GPL 2.0), which comes
+  with Ray Serve. Whoever reaches Ray's own ports runs code on the cluster, so keep them closed and set
+  `RAY_AUTH_MODE=token`. So far it has run without GPUs, on the small model of the tests, and not on a cluster with
+  GPUs.
 - **Observable.** JSON logs with personal data masked, Prometheus metrics `asr_*` on port 9464, OpenTelemetry
   traces.
 - **Image.** Two stages, base images pinned by digest, no weights inside: the model folder is mounted read-only
@@ -463,10 +470,12 @@ backend/
   src/asr/inference/   the model without HTTP: decode, cut, batch, run, search, join
   src/asr/cli/         asr-transcribe, asr-compare and asr-latency
   src/asr/settings/    the environment and the defaults
+  src/asr/cluster.py   the service as a Ray Serve application
   tests/               mirrors src/
   Dockerfile           two stages, base images pinned by digest
 compose.yaml           one GPU server
 deploy/compose.cpu.yaml  over compose.yaml: a computer without a GPU
+deploy/ray/            a Ray cluster, on Kubernetes too
 .github/workflows/ci.yml     the checks above, on each push, pull request and Monday
 .github/workflows/image.yml  the image: built by GitHub, published from a version tag
 .github/dependabot.yml       a pull request each month that updates the pinned actions
@@ -497,6 +506,7 @@ records, in short:
 | ADR 0022 | The GPU records the steps of the search once, when the service starts, and repeats them |
 | ADR 0023 | Between the matrix products the GPU runs commands of our own that give the same bits. They prove it at every start, or the base model's steps run |
 | ADR 0024 | A computer without a GPU runs the same service by a command of its own, and the weights are loaded without a second copy in memory |
+| ADR 0025 | On a Ray cluster a replica is the whole service on one GPU, with its own queue and batches |
 
 ## Model and data
 

@@ -10,11 +10,13 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /
     && rm -rf /var/lib/apt/lists/*
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
+# --build-arg EXTRAS="--extra ray": the image for a Ray cluster (ADR 0025).
+ARG EXTRAS=""
 # Dependencies first: this layer is rebuilt only when the lock file changes.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project $EXTRAS
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable $EXTRAS
 
 FROM python:3.14.11-slim-trixie@sha256:4f5e968fa5626f4e8cd05b669f930d985d25643c98017d71e4a013f42c5debe0
 # ffmpeg decodes every format but plain WAV (inference/audio.py). From Debian trixie.

@@ -117,18 +117,20 @@ def test_a_machine_without_a_card_is_named_not_guessed(monkeypatch):
 
 
 def test_the_stand_without_a_card_starts_as_the_image_does():
-    """compose.cpu.yaml repeats the command of the image with another application."""
+    """compose.cpu.yaml repeats the command of the image with another application and
+    with more time to stop: a long record takes a CPU minutes."""
     lines = (ROOT / "Dockerfile").read_text().splitlines()
     image = json.loads(lines[-1].removeprefix("CMD "))
     stand = (ROOT.parent / "deploy" / "compose.cpu.yaml").read_text()
     # The tag is Compose's own: it drops what compose.yaml says.
     service = yaml.safe_load(stand.replace("!reset", ""))["services"]["asr"]
 
-    assert "asr.main:create_cpu_app" in service["command"]
-    command = [
-        part.replace("create_cpu_app", "create_app") for part in service["command"]
-    ]
-    assert command == image
+    assert image[1] == "asr.main:create_app"
+    assert image[-2:] == ["--timeout-graceful-shutdown", "20"]
+    ours = [image[0], "asr.main:create_cpu_app", *image[2:-1], "600"]
+    assert service["command"] == ours
+    # Docker waits for uvicorn.
+    assert service["stop_grace_period"] == "610s"
 
 
 async def test_the_service_opens_the_model_of_its_folder(model_dir, identity):
