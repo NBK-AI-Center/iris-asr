@@ -143,6 +143,51 @@ async def test_a_body_waits_unread_while_the_others_fill_the_memory(declared):
     assert read.is_set()
 
 
+async def test_a_body_that_stops_halfway_gives_its_room_back():
+    """A gateway that died says nothing: its connection stays, and so would the room."""
+    limits = Limits(max_body_bytes=1024, max_bodies_bytes=1024, body_pause_seconds=0.05)
+    app = app_for(quiet_settings(limits=limits))
+
+    async def reads(request: Request) -> None:
+        await request.body()
+
+    async def half() -> AsyncIterator[bytes]:
+        yield b"x" * 512
+        await asyncio.Event().wait()
+
+    app.add_api_route("/reads", reads, methods=["POST"])
+    async with asyncio.timeout(5), client_for(app) as client:
+        stopped = await client.post(
+            "/reads", content=half(), headers={"Content-Length": "1024"}
+        )
+        whole = await client.post("/reads", content=b"x" * 1024)
+
+    assert stopped.status_code == 408
+    assert stopped.json()["code"] == "common.REQUEST_TIMEOUT"
+    # The rest of the body would come as the next request.
+    assert stopped.headers["Connection"] == "close"
+    assert whole.status_code == 200
+
+
+async def test_an_answer_may_take_longer_than_a_pause_of_the_body():
+    """The wait after the body is for the client to leave: it has no end."""
+    app = app_for(quiet_settings(limits=Limits(body_pause_seconds=0.02)))
+
+    async def slow(request: Request) -> str:
+        await request.body()
+        try:
+            async with asyncio.timeout(0.1):
+                return str(await request.receive())
+        except TimeoutError:
+            return "still there"
+
+    app.add_api_route("/slow", slow, methods=["POST"])
+    async with asyncio.timeout(5), client_for(app) as client:
+        answer = await client.post("/slow", content=b"x")
+
+    assert answer.json() == "still there"
+
+
 async def test_a_refusal_does_not_wait_for_room(identity):
     limits = Limits(max_body_bytes=1024, max_bodies_bytes=1024)
     app = app_for(quiet_settings(limits=limits))

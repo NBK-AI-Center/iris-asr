@@ -2,7 +2,8 @@
 
 A body over the limit gets 413 before it is read; a full process gets 503. All bodies
 together must fit into memory too: one that does not waits unread, and meanwhile costs
-a socket (ADR 0013).
+a socket (ADR 0013). A body that stops halfway gets 408: a gateway that died would
+otherwise keep its room for ever (ADR 0027).
 """
 
 import asyncio
@@ -11,7 +12,7 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from asr.api.codes import Overloaded, TooLarge
+from asr.api.codes import Overloaded, TimedOut, TooLarge
 from asr.api.problems import problem_response
 from asr.settings import Limits
 
@@ -46,16 +47,25 @@ class RequestLimits:
             )
             await response(scope, receive, send)
             return
-        received, inside = 0, False
+        received, inside, whole = 0, False, False
 
         async def counted_receive() -> Message:
             """The body comes into memory here, once there is room for it. One sent in
             chunks is counted as it comes."""
-            nonlocal received, inside
+            nonlocal received, inside, whole
             if not inside:
                 await self._enter(size)
                 inside = True
-            message = await receive()
+            if whole:
+                # What comes after a body is that the client left: there is no hurry.
+                return await receive()
+            try:
+                async with asyncio.timeout(self.limits.body_pause_seconds):
+                    message = await receive()
+            except TimeoutError as error:
+                close = {"Connection": "close"}
+                raise HTTPException(TimedOut.status, headers=close) from error
+            whole = not message.get("more_body", False)
             received += len(message.get("body", b""))
             if received > self.limits.max_body_bytes:
                 raise HTTPException(TooLarge.status)

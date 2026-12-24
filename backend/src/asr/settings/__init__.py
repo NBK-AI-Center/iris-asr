@@ -164,6 +164,8 @@ class Limits(BaseModel):
     # All uploads in memory together, a hundred of the largest. The next one waits
     # unread (ADR 0013).
     max_bodies_bytes: int = Field(default=100 * 64 * 1024 * 1024, ge=1_024)
+    # Seconds a body may stand still halfway: then its sender is gone (ADR 0027).
+    body_pause_seconds: float = Field(default=30.0, gt=0, le=3_600)
     # Requests at once, the waiting ones too: each holds a socket, and a process may be
     # allowed as few as 1 024 open files.
     max_concurrent_requests: int = Field(default=500, ge=1, le=10_000)
