@@ -52,7 +52,8 @@ call, for the 2-hour recording through HTTP too.
 
 The first text of a stream depends on the speech, not only on the length. Three recordings of 2 hours gave it after
 0.27, 0.43 and 0.49 s, and the table has the slowest. The one of 0.43 s has no pauses over 0.7 s between its
-sentences; a recording of 35 minutes of that kind gave its first text after 0.37 s.
+sentences; a recording of 35 minutes of that kind gave its first text after 0.37 s. In the one of 0.49 s a choice
+among the first pieces was too close, so the base model's own search made it, and that took 0.2 s.
 
 ### Quality
 
