@@ -26,6 +26,8 @@ from tests.audio import encode, flac, held_ffmpeg, wav
 
 SHORT = wav(np.zeros(16_000, np.float32))
 LONG = wav(tiny.speech(35.0, seed=6))
+# A piece goes to the queue as soon as it is cut, and the VAD hears blocks of 10 s.
+EARLY = Segmentation(fr_batch_size=1, vad_batch_size=1)
 
 
 def by_gigaam(model: Any, path: Path, vad: Any, rules: Segmentation | None) -> Any:
@@ -199,21 +201,61 @@ async def test_a_long_record_waits_for_room_and_a_short_one_does_not():
 
 async def test_a_long_record_keeps_its_turn_until_its_pieces_are_in_the_queue():
     """Decoded sound is large: no more records hold it than there are turns."""
-    settings = quiet_settings(audio=Audio(decode_workers=1))
+    settings = quiet_settings(audio=Audio(decode_workers=1, quick_workers=1))
     with HeldThreads() as files, HeldThreads() as cutter:
         files.go.set()
         async with asyncio.timeout(5), running(opened(), settings) as intake:
             held = replace(intake, files=files, cutter=cutter)
-            both = [await held.take(LONG, "kk"), await held.take(LONG, "ru")]
+            records = [await held.take(LONG, "kk") for _ in range(3)]
             await cutter.started.wait()
-            # The second one is read up to 30 s, to know that it is long.
-            assert files.given == 2
+            # The third one is read up to 30 s, to know that it is long.
+            assert files.given == 3
 
             cutter.go.set()
-            for queued in both:
+            for queued in records:
                 await queued.finished()
 
-    assert files.given == 3
+    assert files.given == 4
+
+
+async def test_a_call_does_not_wait_for_hours_of_sound(tmp_path, monkeypatch):
+    """Files that take long to read never hold the last turns."""
+    fake = held_ffmpeg(tmp_path, tiny.speech(60.0, seed=7), seconds=40.0)
+    monkeypatch.setattr(audio, "FFMPEG", str(fake))
+    slow = flac(tmp_path).read_bytes()
+    settings = quiet_settings(
+        audio=Audio(decode_workers=1, quick_workers=1, quick_bytes=0)
+    )
+    async with asyncio.timeout(10), running(opened(), settings) as intake:
+        hours = [await intake.take(slow, "ru") for _ in range(2)]
+        call = await intake.take(LONG, "kk")
+        try:
+            async with asyncio.timeout(5):
+                assert (await call.finished()).text
+            assert not any(queued.record.done() for queued in hours)
+        finally:
+            (tmp_path / "go").touch()
+        for queued in hours:
+            await queued.finished()
+
+
+async def test_a_full_queue_takes_no_more_of_a_long_record():
+    """Hours of sound do not overfill it: a call would wait until there is room."""
+    engine = FakeEngine(holds=["exact"])
+    settings = quiet_settings(
+        segmentation=EARLY, batching=Batching(max_queue_seconds=30)
+    )
+    async with asyncio.timeout(10), running(opened(engine), settings) as intake:
+        queued = await intake.take(wav(tiny.speech(120.0, seed=7)), "kk")
+        await asyncio.wait({queued.record}, timeout=0.5)
+
+        assert not queued.record.done()
+        # What it owes: up to 30 s and the pieces of a block more.
+        assert 1 <= intake.batcher.filled <= 2.5
+        engine.go.set()
+        transcript = await queued.finished()
+
+    assert transcript.segments[-1].end > 110
 
 
 async def test_a_client_that_leaves_while_the_first_30_s_are_read_stops_its_ffmpeg(
@@ -319,9 +361,6 @@ async def test_the_queue_stops_with_the_block():
         await engine.started.wait()
 
     assert all(said.cancelled() for said in queued.said)
-
-
-EARLY = Segmentation(fr_batch_size=1, vad_batch_size=1)
 
 
 async def test_the_first_texts_of_a_long_record_come_while_it_is_decoded(

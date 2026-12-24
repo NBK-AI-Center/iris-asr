@@ -336,3 +336,9 @@ def sniff(head: bytes) -> str | None:
     if len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
         return "mp3"
     return None
+
+
+def is_quick(data: bytes, limit: int) -> bool:
+    """Whether a file is read in a second or so, by its size and type: it has at most
+    `limit` bytes, or it is a WAV, which has nothing to decompress."""
+    return len(data) <= limit or sniff(data[:HEAD_BYTES]) == "wav"

@@ -256,6 +256,12 @@ class Audio(BaseModel):
     # Long records decoded and cut at once; each holds up to max_seconds of float32.
     # Beside them as many files are read up to 30 s: the short ones never wait for them.
     decode_workers: int = Field(default=4, ge=1, le=64)
+    # And so many more long records, if they are quick to read: a call does not wait
+    # until hours of sound are read (ADR 0027).
+    quick_workers: int = Field(default=2, ge=0, le=64)
+    # Quick to read: at most so many bytes, ten minutes at 128 kbit/s, or a WAV. A wrong
+    # guess costs time, never a text.
+    quick_bytes: int = Field(default=10 * 1024 * 1024, ge=0)
 
 
 class Stream(BaseModel):
@@ -330,7 +336,9 @@ ON_CPU = Settings(
         # A slow computer is not a card that hangs.
         batch_timeout=600,
     ),
-    audio=Audio(decode_workers=2),
+    # Files are read much faster than a CPU transcribes them, and what is read lies in
+    # the same memory.
+    audio=Audio(decode_workers=1, quick_workers=1),
     # Eight of the largest uploads.
     limits=Limits(max_bodies_bytes=8 * 64 * 1024 * 1024),
 )
