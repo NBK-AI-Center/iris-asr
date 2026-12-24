@@ -14,11 +14,17 @@ The dtypes match from_pretrained(fp16_encoder=True) of the model card: on CUDA t
 encoder in fp16 under autocast, the preprocessor, the heads and the language layers
 in fp32; on a CPU everything in fp32.
 
-The service runs the e2e head only, so the raw one never reaches the card (ADR 0008).
+The service runs the e2e head only, so the raw one is not even read (ADR 0008).
+
+The weights are never in memory twice: the modules are built without them, and each one
+goes from the file straight to its place (ADR 0024).
 """
 
 import hashlib
 import json
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
@@ -29,7 +35,9 @@ import torch
 from gigaam.decoder import RNNTHead
 from hydra.utils import get_class
 from omegaconf import DictConfig, OmegaConf
+from safetensors import safe_open
 from safetensors.torch import load_file
+from torch.nn.modules.module import register_module_parameter_registration_hook
 
 CONFIG = "config.json"
 WEIGHTS = "model.safetensors"
@@ -74,28 +82,26 @@ def load_asr(
             decoding.model_path = str(local)
     # As gigaam.load_model(use_flash=False): Zapformer attends through SDPA.
     gigaam._apply_flash_policy(cfg, False, target)
-    model = gigaam.GigaAMDualASR(cfg)
+    with _without_weights():
+        model = gigaam.GigaAMDualASR(cfg)
     if not isinstance(model.heads[SERVICE_HEAD], RNNTHead):
         raise ModelUnusable(f"the {SERVICE_HEAD} head is not RNN-T")
-    files = _weight_files(folder)
-    state: dict[str, torch.Tensor] = {}
-    for file in files:
-        state.update(load_file(str(file), device="cpu"))
-    model.load_state_dict(
-        {name.removeprefix(PREFIX): value for name, value in state.items()},
-        strict=True,
-    )
     if not all_heads:
-        # Before the card: a head that never runs takes no memory there.
         head, decoding = model.heads[SERVICE_HEAD], model.decodings[SERVICE_HEAD]
         model.heads = torch.nn.ModuleDict({SERVICE_HEAD: head})
         model.decodings = {SERVICE_HEAD: decoding}
-    info = ModelInfo(
-        weights_sha256=sha256_of(files),
-        gigaam_commit=gigaam_commit(),
-        heads=tuple(model.heads),
-        languages=_languages(cfg),
-    )
+    files = _weight_files(folder)
+    half = fp16_encoder and target.type == "cuda"
+    with ThreadPoolExecutor(1, thread_name_prefix="asr-digest") as beside:
+        digest = beside.submit(sha256_of, files)
+        weights = _weights(files, model, target, half_encoder=half)
+        model.load_state_dict(weights, strict=True, assign=True)
+        info = ModelInfo(
+            weights_sha256=digest.result(),
+            gigaam_commit=gigaam_commit(),
+            heads=tuple(model.heads),
+            languages=_languages(cfg),
+        )
     return gigaam._finalize_model(model, fp16_encoder, target), info
 
 
@@ -107,6 +113,52 @@ def load_vad(folder: Path, *, device: str) -> Any:
     vad = gigaam.GigaAMVAD(json.loads(config.read_text(encoding="utf-8")))
     vad.load_state_dict(load_file(str(weights), device="cpu"), strict=True)
     return vad.eval().to(device=torch.device(device), dtype=torch.float32)
+
+
+@contextmanager
+def _without_weights() -> Iterator[None]:
+    """The modules built inside have parameters with a shape and no numbers: gigaam
+    would draw random ones for them."""
+
+    def empty(_: object, __: str, drawn: torch.nn.Parameter) -> torch.nn.Parameter:
+        return torch.nn.Parameter(drawn.to("meta"), requires_grad=drawn.requires_grad)
+
+    # Its annotation forgets that a hook may return the new parameter.
+    hook = register_module_parameter_registration_hook(empty)  # type: ignore[arg-type]
+    try:
+        yield
+    finally:
+        hook.remove()
+
+
+def _weights(
+    files: list[Path], model: Any, target: torch.device, *, half_encoder: bool
+) -> dict[str, torch.Tensor]:
+    """The weights of the model, each on its device and in its dtype. On a CPU those
+    that need no other dtype stay in the file, and the system reads them as it needs."""
+    expected = model.state_dict()
+    unused = tuple(
+        f"heads.{name}." for name in model.cfg.heads if name not in model.heads
+    )
+    backend = "mmap" if target.type == "cpu" else "pread"
+    weights: dict[str, torch.Tensor] = {}
+    for file in files:
+        with safe_open(str(file), framework="pt", backend=backend) as stored:
+            for key in stored.keys():  # noqa: SIM118 - not a dict
+                name = key.removeprefix(PREFIX)
+                if name.startswith(unused):
+                    continue
+                value = stored.get_tensor(key)
+                # A stranger stays as it is: load_state_dict names it.
+                dtype = expected.get(name, value).dtype
+                if (
+                    half_encoder
+                    and name.startswith("encoder.")
+                    and dtype.is_floating_point
+                ):
+                    dtype = torch.float16
+                weights[name] = value.to(target, dtype)
+    return weights
 
 
 def _config(folder: Path) -> DictConfig:

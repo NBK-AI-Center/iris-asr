@@ -15,6 +15,7 @@ from safetensors.torch import load_file, save_file
 from asr.inference.engine import Chunk, Recognizer
 from asr.inference.loader import (
     ModelUnusable,
+    _weights,
     gigaam_commit,
     load_asr,
     load_vad,
@@ -52,6 +53,78 @@ def test_the_folder_gives_the_same_model(model_dir):
     assert info.gigaam_commit == PINNED
     assert info.weights_sha256 == sha256_of([model_dir / "model.safetensors"])
     assert model.cfg.encoder_autocast_dtype == "float32"
+
+
+def test_the_weights_want_gradients_as_gigaams_do(model_dir):
+    """Nobody computes them, but without the mark PyTorch multiplies a batch of matrices
+    by another program of the card: another last bit."""
+    model, _ = load_asr(model_dir, device="cpu", fp16_encoder=True)
+
+    ours, gigaams = (
+        {name: value.requires_grad for name, value in one.named_parameters()}
+        for one in (model, tiny.asr())
+    )
+    assert ours.items() <= gigaams.items()
+
+
+def test_no_random_weights_are_drawn_for_the_model(model_dir):
+    """On 0.8 billion of them the start would wait seconds, and hold them all beside the
+    real ones."""
+    before = torch.random.get_rng_state()
+
+    load_asr(model_dir, device="cpu", fp16_encoder=True)
+
+    assert torch.equal(torch.random.get_rng_state(), before)
+
+
+def test_on_a_cpu_the_weights_stay_in_the_file(model_dir):
+    """The system reads them as it needs, and two processes share them."""
+    file = (model_dir / "model.safetensors").read_bytes()
+    size = int.from_bytes(file[:8], "little")
+    stored = json.loads(file[8 : 8 + size])
+
+    model, _ = load_asr(model_dir, device="cpu", fp16_encoder=True)
+
+    # They lie in memory as in the file, one after another.
+    places = {item["data_offsets"][0] for item in stored.values() if "dtype" in item}
+    known = "heads.e2e.joint.pred.weight"
+    start = model.get_parameter(known).data_ptr()
+    start -= stored[f"model.{known}"]["data_offsets"][0]
+    assert {value.data_ptr() - start for value in model.parameters()} <= places
+
+
+def test_for_a_card_only_the_encoder_is_halved(model_dir):
+    """As gigaam does it: the same rounding, and the heads in fp32."""
+    model = tiny.asr()
+    halved = tiny.asr()
+    halved.encoder.half()
+    files = [model_dir / "model.safetensors"]
+
+    weights = _weights(files, model, torch.device("cpu"), half_encoder=True)
+
+    expected = halved.state_dict()
+    assert weights.keys() == expected.keys()
+    for name, value in weights.items():
+        assert value.dtype == expected[name].dtype, name
+        assert torch.equal(value, expected[name]), name
+
+
+@pytest.mark.parametrize("change", ["missing", "unknown", "another shape"])
+def test_weights_of_another_model_are_refused(model_dir, tmp_path, change):
+    folder = copy(model_dir, tmp_path)
+    file = str(folder / "model.safetensors")
+    state = {name: value.clone() for name, value in load_file(file).items()}
+    name = "model.heads.e2e.joint.pred.weight"
+    if change == "missing":
+        del state[name]
+    elif change == "unknown":
+        state["model.encoder.new"] = torch.zeros(1)
+    else:
+        state[name] = torch.zeros(1, 2)
+    save_file(state, file)
+
+    with pytest.raises(RuntimeError, match="state_dict"):
+        load_asr(folder, device="cpu", fp16_encoder=True)
 
 
 def test_shards_load_as_one_file(model_dir, tmp_path):
