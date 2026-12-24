@@ -11,6 +11,8 @@ services:
       - --proxy-headers
       - --no-access-log
       - --no-server-header
+      - --timeout-keep-alive
+      - "130"
       # A long recording takes a CPU minutes: what has begun is finished.
       - --timeout-graceful-shutdown
       - "600"

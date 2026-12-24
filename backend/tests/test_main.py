@@ -116,11 +116,28 @@ def test_a_machine_without_a_card_is_named_not_guessed(monkeypatch):
     assert Settings().model.device == "cuda"
 
 
+def command_of_the_image() -> list[str]:
+    lines = (ROOT / "Dockerfile").read_text().splitlines()
+    command: list[str] = json.loads(lines[-1].removeprefix("CMD "))
+    return command
+
+
+def test_the_service_never_closes_an_idle_connection_before_the_gateway():
+    """LiteLLM sends the next request on a connection it keeps: closed at that moment,
+    the request is lost. Its longest default is 120 s."""
+    image = command_of_the_image()
+    ray = yaml.safe_load((ROOT.parent / "deploy" / "ray" / "serve.yaml").read_text())
+
+    seconds = int(image[image.index("--timeout-keep-alive") + 1])
+
+    assert seconds > 120
+    assert ray["http_options"]["keep_alive_timeout_s"] == seconds
+
+
 def test_the_stand_without_a_card_starts_as_the_image_does():
     """compose.cpu.yaml repeats the command of the image with another application and
     with more time to stop: a long record takes a CPU minutes."""
-    lines = (ROOT / "Dockerfile").read_text().splitlines()
-    image = json.loads(lines[-1].removeprefix("CMD "))
+    image = command_of_the_image()
     stand = (ROOT.parent / "deploy" / "compose.cpu.yaml").read_text()
     # The tag is Compose's own: it drops what compose.yaml says.
     service = yaml.safe_load(stand.replace("!reset", ""))["services"]["asr"]

@@ -421,6 +421,8 @@ and so does a `UVICORN_` one other than the address. `.env` holds those compose 
   with Ray Serve. Whoever reaches Ray's own ports runs code on the cluster, so keep them closed and set
   `RAY_AUTH_MODE=token`. So far it has run without GPUs, on the small model of the tests, and not on a cluster with
   GPUs.
+- **Behind a gateway.** The image keeps an idle connection for 130 s, longer than LiteLLM does. A connection the
+  service closes first may lose the request that was just sent on it.
 - **Observable.** JSON logs with personal data masked, Prometheus metrics `asr_*` on port 9464, OpenTelemetry
   traces.
 - **Image.** Two stages, base images pinned by digest, no weights inside: the model folder is mounted read-only

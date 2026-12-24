@@ -8,6 +8,8 @@ proxy_location: EveryNode
 http_options:
   host: 0.0.0.0
   port: 8000
+  # As in the image's command: longer than the gateway keeps an idle connection.
+  keep_alive_timeout_s: 130
 logging_config:
   encoding: JSON
   # The service writes a line for each request itself.

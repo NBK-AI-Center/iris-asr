@@ -52,4 +52,6 @@ EXPOSE 8000 9464
 # the image: ASR_MODEL_PATH names a read-only volume (README, "Image").
 # Behind the gateway the deployment sets FORWARDED_ALLOW_IPS to the gateway's subnet:
 # uvicorn takes the client's address from X-Forwarded-For only from there. Never "*".
-CMD ["uvicorn", "asr.main:create_app", "--factory", "--proxy-headers", "--no-access-log", "--no-server-header", "--timeout-graceful-shutdown", "20"]
+# --timeout-keep-alive: LiteLLM keeps an idle connection for 15 s, before 1.107 for 120 s.
+# If the service closed it first (uvicorn: 5 s), a request sent on it would be lost.
+CMD ["uvicorn", "asr.main:create_app", "--factory", "--proxy-headers", "--no-access-log", "--no-server-header", "--timeout-keep-alive", "130", "--timeout-graceful-shutdown", "20"]
