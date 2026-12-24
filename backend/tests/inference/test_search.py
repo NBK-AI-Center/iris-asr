@@ -8,7 +8,7 @@ from torch import Tensor
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from asr.inference.decoding import STEPS, Walk, _doubts, greedy, project
-from asr.inference.search import CardWalk, same_labels, weights
+from asr.inference.search import CardWalk, same_search, weights
 from tests import tiny
 from tests.card import Processor, spoiled
 from tests.scripts import NOISE, PIECES, Script, random_script
@@ -113,4 +113,37 @@ def test_a_card_proves_its_search_at_the_start(processor, broken, place):
     send = spoiled(processor, broken, place)
     plain, card = walks(head, 3, torch.zeros(8, 40, 16), send)
 
-    assert same_labels(card, plain, 1e-3) == (broken is None)
+    assert same_search(card, plain, 1e-3) == (broken is None)
+
+
+@torch.inference_mode()
+def test_a_card_that_finds_the_labels_by_other_leads_is_not_trusted(processor):
+    """Every choice would look sure, and no close one would be computed again."""
+
+    def send(name: str, rows: int, columns: int, *values: Any) -> None:
+        processor(name, rows, columns, *values)
+        if name == "choose":
+            values[2][..., 1:] -= 1
+
+    plain, card = walks(tiny.asr().heads["e2e"], 3, torch.zeros(8, 40, 16), send)
+
+    assert not same_search(card, plain, 1e-3)
+
+
+@torch.inference_mode()
+def test_an_lstm_that_cudnn_rounds_coarser_is_no_reason_for_distrust(
+    processor, monkeypatch
+):
+    """On the H200 it does so for two to five pieces and for 32 and more."""
+    head = tiny.asr().heads["e2e"]
+    exact = head.decoder.lstm.forward
+
+    def coarser(*values: Any) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+        output, (hidden, cell) = exact(*values)
+        size = 1 + 0.01 * torch.backends.cudnn.enabled
+        return output * size, (hidden * size, cell * size)
+
+    monkeypatch.setattr(head.decoder.lstm, "forward", coarser)
+    plain, card = walks(head, 3, torch.zeros(8, 40, 16), processor)
+
+    assert same_search(card, plain, 1e-3)
