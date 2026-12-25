@@ -20,6 +20,14 @@ on short recordings and 3.7 times faster on long ones.
 Requests of many users share one pass of the GPU, and any piece whose text a shared batch could have changed is
 computed again the way the base model computes it.
 
+## Demo
+
+https://github.com/user-attachments/assets/fe701275-4008-4f5f-8256-0b14df35b03a
+
+On the left is the base model with its standard inference code, on the right Iris ASR. They ran one after the other on
+one NVIDIA H200, on the same recordings, and the video replays what each terminal printed. It shows the 2-hour
+recording in real time and fast-forwards the 2,278 short ones 20 times. The transcripts are identical.
+
 ## Results
 
 <p align="center">
